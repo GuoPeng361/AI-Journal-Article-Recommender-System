@@ -3,6 +3,10 @@
 
 ##########说明########
 
+# 使用 HuggingFace 国内镜像，解决模型下载慢/中断问题
+import os
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
 user_abstract="Insert Abstract"#此处输入摘要
 # 返回相近文章及其被引次数、期刊
 ##########
@@ -11,7 +15,7 @@ from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
-from openai import OpenAI
+from volcenginesdkarkruntime import Ark
 import requests
 import time
 import csv
@@ -23,9 +27,16 @@ import sys
 print('匹配中。预计需要20秒。')
 all_start_time = time.time()
 match_start_time = time.time()
-# 初始化模型
-kw_model = KeyBERT(model=SentenceTransformer("all-MiniLM-L6-v2"))#此处改为您的本地模型
-specter_model = SentenceTransformer("allenai-spector")#此处改为您的本地模型
+# 初始化模型（优化方向3：升级为更强的学术 Embedding 模型 specter2_base）
+SPECTER_MODEL_NAME = "allenai/specter2_base"
+try:
+    kw_model = KeyBERT(model=SentenceTransformer(SPECTER_MODEL_NAME))
+    specter_model = SentenceTransformer(SPECTER_MODEL_NAME)
+except Exception as e:
+    print(f"[错误] 模型加载失败：{e}")
+    print(f"请确认模型 '{SPECTER_MODEL_NAME}' 已下载，或执行：")
+    print(f"  python -c \"from sentence_transformers import SentenceTransformer; SentenceTransformer('{SPECTER_MODEL_NAME}')\"")
+    sys.exit(1)
 
 # 定义被引次数区间
 citation_ranges = [
@@ -37,8 +48,8 @@ citation_ranges = [
     (10000, 100000)
 ]
 
-# 关键词提取函数
-def extract_keywords(text, top_n=10):
+# 关键词提取函数（优化方向2：减少关键词数量以降低噪音）
+def extract_keywords(text, top_n=4):
     keywords = kw_model.extract_keywords(text, keyphrase_ngram_range=(1, 2), stop_words='english', top_n=top_n)
     return [kw for kw, score in keywords]
 
@@ -92,7 +103,16 @@ def fetch_range_results(query_encoded, min_cite, max_cite, per_range_count):
 # 并发执行所有区间查询
 def search_openalex_by_keywords_and_citations(keywords, citation_ranges, per_range_count=20):
     all_results = []
-    query = " OR ".join(keywords)
+    # 优化方向2：前两个关键词用 AND 精准匹配，后续关键词用 OR 扩展召回
+    if len(keywords) >= 2:
+        core = " AND ".join(keywords[:2])
+        rest = keywords[2:]
+        if rest:
+            query = f"({core}) OR ({' OR '.join(rest)})"
+        else:
+            query = core
+    else:
+        query = " AND ".join(keywords)
     query_encoded = quote(query)
 
     with ThreadPoolExecutor(max_workers=len(citation_ranges)) as executor:
@@ -137,7 +157,7 @@ def process_paper(paper, user_vec):
 
 # 主流程：关键词提取 + 并发获取 + 并发计算相似度
 def online_similar_search(user_abstract, top_k=40, max_workers=8):
-    keywords = extract_keywords(user_abstract, top_n=10)
+    keywords = extract_keywords(user_abstract, top_n=4)
     print(f"\n【提取关键词】: {keywords}")
 
     papers = search_openalex_by_keywords_and_citations(keywords, citation_ranges, per_range_count=20)
@@ -200,14 +220,20 @@ print('')
 print('生成中。预计需要100秒。')
 isgs_start_time = time.time()#记录起始时间
 
-client = OpenAI(#大模型URL和API
-    base_url="https://api.deepseek.com/",#此处改为您的大模型
-    api_key="",#此处改为您的key
+# 优化方向4：从系统环境变量读取 ARK_API_KEY，缺失时给出友好提示
+_API_KEY = os.getenv('ARK_API_KEY')
+if not _API_KEY or not _API_KEY.strip():
+    print("[错误] 未检测到环境变量 ARK_API_KEY。")
+    print("请在系统环境变量中配置 ARK_API_KEY，配置方法见：https://www.volcengine.com/docs/82379/1399008")
+    sys.exit(1)
+client = Ark(
+    base_url='https://ark.cn-beijing.volces.com/api/v3',
+    api_key=_API_KEY,
 )
 
-def askaiforshot(forshot):#prompt部分
+def askaiforshot(forshot):  # prompt部分
     completion = client.chat.completions.create(
-        model="deepseek-chat",
+        model="doubao-seed-1-8-251228",
         messages=[
             {
                     "role": "system",
@@ -219,6 +245,8 @@ def askaiforshot(forshot):#prompt部分
             }
         ]
     )
+    usage = completion.usage
+    print(f"[Token 用量 - 生成参考评分] 输入: {usage.prompt_tokens}  输出: {usage.completion_tokens}  合计: {usage.total_tokens}")
     con = completion.choices[0].message.content
     return con
 
@@ -232,9 +260,9 @@ print('')
 print('评分中。预计需要3分钟。')
 isgs_work_start_time = time.time()#记录起始时间
 
-def askai(shot,question):#prompt部分
+def askai(shot, question):  # prompt部分
     completion = client.chat.completions.create(
-        model="deepseek-chat",
+        model="doubao-seed-1-8-251228",
         messages=[
             {
                     "role": "system",
@@ -246,27 +274,51 @@ def askai(shot,question):#prompt部分
             }
         ]
     )
+    usage = completion.usage
+    print(f"[Token 用量 - 单篇评分] 输入: {usage.prompt_tokens}  输出: {usage.completion_tokens}  合计: {usage.total_tokens}")
     con = float(completion.choices[0].message.content)
     return con
 
 finalresult = float(askai(shot,user_abstract))#输入摘要的评分结果
 #print(finalresult)
 
-finalresultcomparemixed = []#比较摘要的评分
-for i, paper in enumerate(matches):
-    data = str(paper['Abstract'])
-    result = {}
-    result['title'] = paper['title']
-    result['score'] = askai(shot,data)
-    result['Journal Name'] = paper['Journal Name']
-    result['2023影响因子']=paper['2023影响因子']
-    result['5年影响因子']=paper['5年影响因子']
-    result['JCR分区']=paper['JCR分区']
-    result['JCR排名']=paper['JCR排名']
-    result['中科院分区']=paper['中科院分区']
-    finalresultcomparemixed.append(result)
+# 优化方向1：相似度权重（可调），用于加权排序公式
+SIMILARITY_WEIGHT = 5.0
 
-finalresultcompare = sorted(finalresultcomparemixed, key=lambda x:abs(x['score']-finalresult))
+# 并发评分：将串行 API 调用改为多线程并发，大幅缩短评分耗时
+def score_paper(paper):
+    data = str(paper['Abstract'])
+    score = askai(shot, data)
+    return {
+        'title': paper['title'],
+        'score': score,
+        'similarity': paper['similarity'],
+        'Journal Name': paper['Journal Name'],
+        '2023影响因子': paper['2023影响因子'],
+        '5年影响因子': paper['5年影响因子'],
+        'JCR分区': paper['JCR分区'],
+        'JCR排名': paper['JCR排名'],
+        '中科院分区': paper['中科院分区'],
+    }
+
+finalresultcomparemixed = []  # 比较摘要的评分
+with ThreadPoolExecutor(max_workers=8) as executor:
+    futures = {executor.submit(score_paper, paper): i for i, paper in enumerate(matches)}
+    done_count = 0
+    for future in as_completed(futures):
+        try:
+            result = future.result()
+            finalresultcomparemixed.append(result)
+        except Exception as e:
+            print(f"评分出错: {e}")
+        done_count += 1
+        print(f"评分进度: {done_count}/{len(matches)}", end='\r')
+
+# 优化方向1：加权排序：打分差距越小越好，相似度越高越好
+finalresultcompare = sorted(
+    finalresultcomparemixed,
+    key=lambda x: abs(x['score'] - finalresult) - (x['similarity'] * SIMILARITY_WEIGHT)
+)
 recommendnumber = 0
 recommend_list = []
 for i, entry in enumerate(finalresultcompare):
@@ -274,6 +326,7 @@ for i, entry in enumerate(finalresultcompare):
     recommend = entry
     recommend.pop('title')
     recommend.pop('score')
+    recommend.pop('similarity', None)  # 优化方向1：输出时移除内部字段
     if recommend_title != 'N/A' and recommendnumber <=4 and recommend_title not in recommend_list:
         print(recommend)
         recommendnumber += 1
