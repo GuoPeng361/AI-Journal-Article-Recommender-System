@@ -1,4 +1,12 @@
 # AI期刊投递推荐助手 AI Journal Recommender 
+cd back-end
+pip install -r requirements.txt
+uvicorn main:app --reload --port 8000
+
+
+{
+  "abstract": "Chinese characters listed in the Chinese Proficiency Grading Standards for International Chinese Language Education represent the core learning targets for CSL learners. Existing grading schemes, however, rely primarily on linguistic attributes such as frequency and structural complexity, while giving insufficient consideration to learner-centered cognitive processing demands. This study addressed this gap by constructing the first cognitive processing dataset encompassing all characters in the Standards, based on a large-scale behavioral dataset from advanced CSL learners. We developed a composite measure of cognitive efficiency that integrates response speed, accuracy, processing stability, and data reliability. The measure demonstrated solid reliability and validity through internal consistency checks, principal component analysis, and multivariate prediction models. Using K-means clustering, we derived a three-tier cognitive efficiency classification and mapped it onto the official instructional levels. Results indicated noticeable mismatches: some low-efficiency characters appeared at beginner levels, while certain moderate- or high-efficiency characters were introduced later. These discrepancies may imply an increased cognitive load for beginners and reduced instructional efficiency for advanced learners. Keywords: Instructional level, Chinese characters, Cognitive Efficiency Score, CSL learners"
+}
 
 南京大学2025年春季课程“人工智能+产品：创意、设计与开发实践”的小组课程作业。   
 This is a group class project for the Spring 2025 course "AI + Products: Creativity, Design and Development Practices" at Nanjing University.    

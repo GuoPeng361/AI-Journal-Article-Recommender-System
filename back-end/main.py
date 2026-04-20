@@ -1,78 +1,480 @@
 ﻿#!/usr/bin/env python
 # coding: utf-8
 """
-main.py - 项目入口
+main.py - FastAPI + LangGraph 重构版
+AI 期刊推荐系统：基于人工审批（Human-in-the-loop）的前后端分离架构
 """
 
-# 必须最先执行，设置 HuggingFace 镜像
+# 必须最先执行，设置 HuggingFace 镜像（须在导入 transformers 前生效）
 import config  # noqa: F401
 
-import sys
-import time
+import uuid
+from typing import Any
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from searcher import online_similar_search, enrich_with_journal_info
-from scorer   import translate_to_english, generate_reference_scores, score_abstract, batch_score_and_rank
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-# 在此处填写你的论文摘要（支持中文，会自动翻译为英文）
-user_abstract = """
-本研究提出了一种基于大语言模型与检索增强生成（RAG）技术的智能学术期刊推荐系统。
-针对研究人员在投稿选刊时面临的信息过载与匹配效率低下问题，系统以用户输入的论文摘要为核心，
-通过语义向量检索从开放学术数据库中筛选高相似度的已发表论文，
-并结合大语言模型对目标期刊的学科范围、影响因子及审稿偏好进行多维度评分。
-实验结果表明，与传统关键词匹配方法相比，本系统在Top-5推荐准确率上提升了23.6%，
-平均推荐响应时间控制在5分钟以内，具有较强的实用价值与可扩展性。
-"""
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from typing_extensions import TypedDict
 
-if __name__ == "__main__":
-    all_start = time.time()
+from embedder import extract_keywords, embed_text, compute_similarity
+from searcher import search_openalex, enrich_with_journal_info, _process_paper
+from config import TOP_K_PAPERS, ARK_BASE_URL, ARK_MODEL, get_ark_api_key
 
-    # Step 1: 中文自动翻译
-    user_abstract = translate_to_english(user_abstract)
 
-    # Step 2: OpenAlex 检索 + 相似度筛选
-    print("匹配中。预计需要20秒。")
-    match_start = time.time()
+# ══════════════════════════════════════════════════════════════════════════════
+# 1. LangGraph 状态定义 (State)
+# ══════════════════════════════════════════════════════════════════════════════
 
-    matches = online_similar_search(user_abstract)
-    matches = enrich_with_journal_info(matches)
+class RecommenderState(TypedDict):
+    """推荐工作流的完整状态，贯穿整个 LangGraph 生命周期"""
+    abstract: str                      # 用户初始输入的摘要
+    keywords: list[str]                # 提取出的或用户修改后的关键词
+    candidate_papers: list[dict]       # 初步检索并补充了信息的论文列表
+    approved_paper_ids: list[str]      # 前端审批后保留的论文 ID
+    user_action: str                   # 前端审批动作："continue" 或 "research"
+    final_recommendations: list[dict]  # 大模型打分后的最终结果
 
-    print(f"\n匹配完成，耗时: {time.time() - match_start:.2f}秒")
 
-    if len(matches) <= 10:
-        print("从 OpenAlex 获取的相关论文严重不足，无法为您匹配。")
-        sys.exit(1)
-    elif len(matches) <= 20:
-        print("从 OpenAlex 获取的相关论文不足，匹配结果可能较差。")
+# ══════════════════════════════════════════════════════════════════════════════
+# 2. 豆包大模型调用占位函数（Mock，可替换为真实 SDK 实现）
+# ══════════════════════════════════════════════════════════════════════════════
 
-    # Step 3: 生成参考评分（取最后 10 篇作为样本）
-    print("\n生成中。预计需要100秒。")
-    gen_start = time.time()
+def doubao_evaluate_and_sort(abstract: str, papers: list[dict]) -> list[dict]:
+    """
+    [占位 Mock] 调用豆包大模型对候选论文进行评分和排序。
 
-    reference_shot = generate_reference_scores(str(matches[-10:]))
+    实际接入时，请将下方注释的 SDK 调用代码取消注释并填写完整逻辑。
+    参考文档：https://www.volcengine.com/docs/82379/1399008
 
-    print(f"生成完成，耗时: {time.time() - gen_start:.2f}秒")
+    返回格式（在原 paper 字段基础上追加）：
+        llm_score (float):             大模型评分，0-10 分
+        recommendation_reason (str):   大模型输出的推荐理由
+    """
+    # ── 真实 SDK 调用示例（取消注释后填入实际解析逻辑）──────────────────────
+    # import json
+    # from volcenginesdkarkruntime import Ark
+    #
+    # client = Ark(api_key=get_ark_api_key(), base_url=ARK_BASE_URL)
+    #
+    # papers_summary = "\n".join(
+    #     f"[{i+1}] 标题: {p.get('title', 'N/A')}\n"
+    #     f"    摘要: {p.get('Abstract', '')[:300]}..."
+    #     for i, p in enumerate(papers)
+    # )
+    # prompt = f"""你是一位学术期刊推荐专家。
+    # 用户摘要：
+    # {abstract}
+    #
+    # 以下是候选论文（已按语义相似度初步排序）：
+    # {papers_summary}
+    #
+    # 请为每篇论文打分（0-10 分），并给出简短的推荐理由。
+    # 以 JSON 数组返回，格式：[{{"index": 1, "score": 8.5, "reason": "..."}}]
+    # 只返回 JSON，不要其他内容。"""
+    #
+    # response = client.chat.completions.create(
+    #     model=ARK_MODEL,
+    #     messages=[{"role": "user", "content": prompt}],
+    # )
+    # raw = response.choices[0].message.content.strip()
+    # scores = json.loads(raw)   # [{"index": 1, "score": ..., "reason": ...}, ...]
+    #
+    # result = []
+    # for item in scores:
+    #     idx = item["index"] - 1
+    #     if 0 <= idx < len(papers):
+    #         enriched = dict(papers[idx])
+    #         enriched["llm_score"] = item["score"]
+    #         enriched["recommendation_reason"] = item["reason"]
+    #         result.append(enriched)
+    # result.sort(key=lambda x: x.get("llm_score", 0), reverse=True)
+    # return result
+    # ─────────────────────────────────────────────────────────────────────────
 
-    # Step 4: 对用户摘要打分
-    print("\n评分中。预计需要3分钟。")
-    score_start = time.time()
+    # Mock 实现：按现有相似度降序，附加模拟评分
+    result = []
+    for i, paper in enumerate(papers):
+        enriched = dict(paper)
+        enriched["llm_score"] = round(max(0.0, 8.5 - i * 0.4), 1)  # 模拟递减评分
+        enriched["recommendation_reason"] = (
+            f"[Mock] 该论文与您的摘要具有较高语义相关性"
+            f"（相似度：{paper.get('similarity', 0):.3f}），"
+            f"发表于《{paper.get('Journal Name', 'N/A')}》，"
+            f"引用数 {paper.get('Citations', 0)}，"
+            f"中科院分区：{paper.get('中科院分区', 'N/A')}。"
+        )
+        result.append(enriched)
 
-    user_score = score_abstract(user_abstract, reference_shot)
+    result.sort(key=lambda x: x.get("llm_score", 0), reverse=True)
+    return result
 
-    # Step 5: 对所有候选论文并发评分 + 加权排序
-    ranked = batch_score_and_rank(matches, user_score, reference_shot)
 
-    print(f"评分完成，耗时: {time.time() - score_start:.2f}秒")
+# ══════════════════════════════════════════════════════════════════════════════
+# 3. LangGraph 节点定义 (Nodes)
+# ══════════════════════════════════════════════════════════════════════════════
 
-    # Step 6: 输出推荐期刊（去重，最多 5 个）
-    print("\n══════════════ 推荐期刊 ══════════════")
-    seen, count = set(), 0
-    for entry in ranked:
-        journal = entry["Journal Name"]
-        if journal == "N/A" or journal in seen or count >= 5:
-            continue
-        output = {k: v for k, v in entry.items() if k not in ("title", "score", "similarity")}
-        print(output)
-        seen.add(journal)
-        count += 1
+def search_node(state: RecommenderState) -> dict:
+    """
+    检索节点：
+    1. 若 state 中无关键词则自动从摘要提取，否则沿用用户修改后的关键词
+    2. 调用 OpenAlex 并发检索候选论文
+    3. 计算每篇论文与用户摘要的向量相似度，筛选 TOP_K_PAPERS 篇
+    4. 从本地 CSV 补充期刊分区、影响因子等信息
+    """
+    print("\n" + "═" * 60)
+    print("[search_node] ▶ 节点启动")
 
-    print(f"\n全部完成，总耗时: {time.time() - all_start:.2f}秒")
+    abstract = state["abstract"]
+    print(f"[search_node] 输入摘要（前100字）：{abstract[:100]}...")
+
+    # 优先使用 state 中已有关键词（支持用户修改后重新检索）
+    existing_keywords = state.get("keywords")
+    if existing_keywords:
+        keywords = existing_keywords
+        print(f"[search_node] 使用用户提供的关键词：{keywords}")
+    else:
+        print("[search_node] 未检测到关键词，开始从摘要中自动提取...")
+        keywords = extract_keywords(abstract)
+        print(f"[search_node] 关键词提取完成：{keywords}")
+
+    # 调用 OpenAlex 检索原始论文列表
+    print(f"[search_node] 正在调用 OpenAlex 检索，关键词：{keywords}")
+    raw_papers = search_openalex(keywords)
+    print(f"[search_node] OpenAlex 返回原始论文数：{len(raw_papers)} 篇")
+
+    # 计算用户摘要的向量表示，用于后续相似度比较
+    print("[search_node] 正在对用户摘要进行向量化...")
+    user_vec = embed_text(abstract)
+    print("[search_node] 摘要向量化完成")
+
+    # 并发向量化每篇论文并计算相似度
+    print(f"[search_node] 正在并发计算 {len(raw_papers)} 篇论文的相似度...")
+    processed: list[dict] = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {
+            executor.submit(_process_paper, paper, user_vec): paper
+            for paper in raw_papers
+        }
+        for future in as_completed(futures):
+            result = future.result()
+            if result is not None:
+                processed.append(result)
+
+    print(f"[search_node] 有效论文（含摘要）数：{len(processed)} 篇")
+
+    # 按相似度降序排列，取前 TOP_K_PAPERS 篇
+    processed.sort(key=lambda x: x.get("similarity", 0), reverse=True)
+    candidate_papers = processed[:TOP_K_PAPERS]
+    print(f"[search_node] 取相似度 TOP {TOP_K_PAPERS} 篇：")
+    for i, p in enumerate(candidate_papers):
+        print(f"  [{i+1}] 相似度={p.get('similarity', 0):.4f} | 标题={p.get('title', 'N/A')[:60]}")
+
+    # 从本地期刊数据库补充分区、影响因子等信息
+    print("[search_node] 正在从本地 CSV 补充期刊信息...")
+    candidate_papers = enrich_with_journal_info(candidate_papers)
+    print("[search_node] 期刊信息补充完成")
+    print("[search_node] ◀ 节点完成，候选论文已写入 state")
+    print("═" * 60)
+
+    return {
+        "keywords": keywords,
+        "candidate_papers": candidate_papers,
+    }
+
+
+def human_review_node(state: RecommenderState) -> dict:
+    """
+    人工审批节点（空节点）：
+    本节点不执行任何逻辑，仅作为 LangGraph 断点位置占位符。
+    图在执行到本节点之前（interrupt_before）自动暂停，等待前端用户反馈。
+    前端反馈通过 /api/workflow/feedback 接口写入状态后，图从此处恢复执行。
+    """
+    print("\n" + "─" * 60)
+    print("[human_review_node] ▶ 节点执行（断点已跳过，正在恢复流程）")
+    print(f"[human_review_node] 用户动作：{state.get('user_action', '未设置')}")
+    print(f"[human_review_node] 当前关键词：{state.get('keywords', [])}")
+    print(f"[human_review_node] 审批保留论文 ID：{state.get('approved_paper_ids', [])}")
+    print("─" * 60)
+    pass
+
+
+def llm_eval_node(state: RecommenderState) -> dict:
+    """
+    大模型评估节点：
+    1. 根据用户审批保留的论文 ID 过滤候选论文（未指定则保留全部）
+    2. 调用豆包大模型对过滤后的论文进行评分和排序
+    3. 将带评分的最终结果写入 final_recommendations
+    """
+    print("\n" + "═" * 60)
+    print("[llm_eval_node] ▶ 节点启动")
+
+    candidate_papers = state.get("candidate_papers", [])
+    approved_ids = state.get("approved_paper_ids", [])
+    print(f"[llm_eval_node] 候选论文总数：{len(candidate_papers)} 篇")
+    print(f"[llm_eval_node] 用户审批保留的论文 ID：{approved_ids if approved_ids else '（未指定，保留全部）'}")
+
+    # 若用户指定了保留列表，则按 ID 过滤；否则保留全部候选论文
+    if approved_ids:
+        filtered_papers = [p for p in candidate_papers if p.get("id") in approved_ids]
+        print(f"[llm_eval_node] 过滤后剩余论文数：{len(filtered_papers)} 篇")
+    else:
+        filtered_papers = candidate_papers
+        print(f"[llm_eval_node] 未过滤，送入评分论文数：{len(filtered_papers)} 篇")
+
+    # 调用大模型评分（当前为 Mock，可替换为上方注释的真实 SDK 调用）
+    print("[llm_eval_node] 正在调用豆包大模型进行评分排序...")
+    final_recommendations = doubao_evaluate_and_sort(state["abstract"], filtered_papers)
+    print(f"[llm_eval_node] 评分完成，最终推荐结果 {len(final_recommendations)} 篇：")
+    for i, r in enumerate(final_recommendations):
+        print(
+            f"  [{i+1}] 评分={r.get('llm_score', 'N/A')} "
+            f"| 期刊={r.get('Journal Name', 'N/A')} "
+            f"| 标题={str(r.get('title', 'N/A'))[:50]}"
+        )
+    print("[llm_eval_node] ◀ 节点完成")
+    print("═" * 60)
+
+    return {"final_recommendations": final_recommendations}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4. 条件路由 (Conditional Edges)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def route_after_human(state: RecommenderState) -> str:
+    """
+    根据用户审批动作决定下一步走向：
+    - "research" → 回到 search_node 重新检索（关键词已由前端更新）
+    - "continue" → 进入 llm_eval_node 进行大模型评分
+    """
+    action = state.get("user_action")
+    if action == "research":
+        print(f"[route_after_human] 路由决策：用户选择重新检索 → search_node")
+        return "search_node"
+    print(f"[route_after_human] 路由决策：用户选择继续评分 → llm_eval_node")
+    return "llm_eval_node"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5. LangGraph 图的构建与编译
+# ══════════════════════════════════════════════════════════════════════════════
+
+# 内存 Checkpointer：为每个 thread_id 独立保存状态快照，支持多会话并发
+_memory_checkpointer = MemorySaver()
+
+_builder = StateGraph(RecommenderState)
+
+# 注册节点
+_builder.add_node("search_node",       search_node)
+_builder.add_node("human_review_node", human_review_node)
+_builder.add_node("llm_eval_node",     llm_eval_node)
+
+# 设置入口节点
+_builder.set_entry_point("search_node")
+
+# 静态边：检索完成后进入人工审批节点
+_builder.add_edge("search_node", "human_review_node")
+
+# 条件边：人工审批节点后根据用户动作分流
+_builder.add_conditional_edges(
+    "human_review_node",
+    route_after_human,
+    {
+        "search_node":   "search_node",    # 重新检索
+        "llm_eval_node": "llm_eval_node",  # 进入评分
+    },
+)
+
+# 评分完成后结束
+_builder.add_edge("llm_eval_node", END)
+
+# 编译图：设置断点在 human_review_node 之前（图执行到此处自动暂停）
+graph = _builder.compile(
+    checkpointer=_memory_checkpointer,
+    interrupt_before=["human_review_node"],
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6. FastAPI 应用与接口定义
+# ══════════════════════════════════════════════════════════════════════════════
+
+app = FastAPI(
+    title="AI 期刊推荐系统",
+    description="基于 LangGraph + FastAPI 的学术期刊智能推荐服务（含人工审批流程）",
+    version="2.0.0",
+)
+
+# 允许前端跨域访问（开发阶段放开全部来源，生产环境请收窄 allow_origins）
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── Pydantic 请求模型 ─────────────────────────────────────────────────────────
+
+class StartRequest(BaseModel):
+    abstract: str  # 用户输入的论文摘要（支持中英文）
+
+
+class FeedbackRequest(BaseModel):
+    thread_id: str                      # 会话 ID（由 /start 接口返回）
+    action: str                         # 审批动作："continue" 或 "research"
+    keywords: list[str] = []            # 用户修改后的关键词（action="research" 时生效）
+    approved_paper_ids: list[str] = []  # 用户审批保留的论文 ID 列表
+
+
+# ── 工具函数 ──────────────────────────────────────────────────────────────────
+
+def _serialize_papers(papers: list[dict]) -> list[dict]:
+    """
+    将论文列表序列化为 JSON 安全格式。
+    主要处理 numpy scalar（如 float32）等无法直接 JSON 序列化的类型。
+    """
+    result = []
+    for paper in papers:
+        serialized = {}
+        for k, v in paper.items():
+            if hasattr(v, "item"):  # numpy scalar → Python 原生类型
+                v = v.item()
+            serialized[k] = v
+        result.append(serialized)
+    return result
+
+
+# ── 接口 1：启动工作流 ────────────────────────────────────────────────────────
+
+@app.post("/api/workflow/start")
+async def start_workflow(req: StartRequest):
+    """
+    启动推荐工作流。
+
+    流程：
+    1. 为本次会话生成唯一 thread_id
+    2. 以用户摘要为初始状态启动 LangGraph
+    3. 图执行 search_node 后，在 human_review_node 之前自动暂停
+    4. 返回 thread_id、提取的关键词和候选论文列表，供前端展示审批
+
+    返回示例：
+        {
+            "thread_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+            "keywords": ["retrieval augmented generation", "llm"],
+            "papers": [{ "title": "...", "similarity": 0.92, ... }]
+        }
+    """
+    if not req.abstract.strip():
+        raise HTTPException(status_code=400, detail="摘要内容不能为空")
+
+    thread_id = str(uuid.uuid4())
+    run_config = {"configurable": {"thread_id": thread_id}}
+
+    print(f"\n{'*' * 60}")
+    print(f"[/api/workflow/start] 收到请求，thread_id={thread_id}")
+    print(f"[/api/workflow/start] 摘要（前100字）：{req.abstract[:100]}...")
+
+    # 启动图，graph.invoke 会在断点处自动暂停并返回
+    graph.invoke({"abstract": req.abstract}, config=run_config)
+
+    # 读取断点处的最新状态快照
+    snapshot = graph.get_state(run_config)
+    state_values = snapshot.values
+
+    print(f"[/api/workflow/start] 图已暂停于断点，准备返回前端")
+    print(f"[/api/workflow/start] 关键词：{state_values.get('keywords', [])}")
+    print(f"[/api/workflow/start] 候选论文数：{len(state_values.get('candidate_papers', []))} 篇")
+    print(f"{'*' * 60}\n")
+
+    return {
+        "thread_id": thread_id,
+        "keywords":  state_values.get("keywords", []),
+        "papers":    _serialize_papers(state_values.get("candidate_papers", [])),
+    }
+
+
+# ── 接口 2：提交人工审批反馈并恢复工作流 ──────────────────────────────────────
+
+@app.post("/api/workflow/feedback")
+async def submit_feedback(req: FeedbackRequest):
+    """
+    提交人工审批反馈，恢复暂停的工作流。
+
+    流程：
+    1. 校验 thread_id 对应的会话是否存在
+    2. 将用户的 action / keywords / approved_paper_ids 写入当前状态
+       （as_node="human_review_node"，使路由逻辑能正确读取到新状态）
+    3. 调用 graph.invoke(None) 从断点处恢复执行
+    4. 根据执行结果判断返回类型：
+       - action="research"：图重新执行 search_node 并再次暂停，返回新论文列表
+       - action="continue"：图执行 llm_eval_node 完成评分，返回最终推荐结果
+
+    返回示例（重新检索）：
+        { "step": "review", "keywords": [...], "papers": [...] }
+
+    返回示例（评分完毕）：
+        { "step": "final", "recommendations": [...] }
+    """
+    if req.action not in ("continue", "research"):
+        raise HTTPException(status_code=400, detail="action 必须为 'continue' 或 'research'")
+
+    run_config = {"configurable": {"thread_id": req.thread_id}}
+
+    print(f"\n{'*' * 60}")
+    print(f"[/api/workflow/feedback] 收到请求，thread_id={req.thread_id}")
+    print(f"[/api/workflow/feedback] 用户动作：{req.action}")
+    print(f"[/api/workflow/feedback] 传入关键词：{req.keywords}")
+    print(f"[/api/workflow/feedback] 审批保留论文 ID：{req.approved_paper_ids}")
+
+    # 校验会话是否存在
+    snapshot = graph.get_state(run_config)
+    if not snapshot or not snapshot.values:
+        raise HTTPException(
+            status_code=404,
+            detail=f"未找到 thread_id '{req.thread_id}' 对应的会话，请先调用 /start 接口",
+        )
+
+    # 构造需要更新的状态字段
+    state_update: dict[str, Any] = {"user_action": req.action}
+    if req.action == "research" and req.keywords:
+        # 将用户修改后的关键词写入，search_node 下次执行时会优先使用这些关键词
+        state_update["keywords"] = req.keywords
+    if req.approved_paper_ids:
+        state_update["approved_paper_ids"] = req.approved_paper_ids
+
+    print(f"[/api/workflow/feedback] 即将写入 state 的字段：{list(state_update.keys())}")
+
+    # 将前端反馈写入状态，as_node 指定为 human_review_node，
+    # 使 LangGraph 将此次更新视为 human_review_node 的输出，路由逻辑随即生效
+    graph.update_state(run_config, state_update, as_node="human_review_node")
+    print("[/api/workflow/feedback] state 更新完成，准备恢复图执行...")
+
+    # 从当前断点恢复执行（传 None 表示继续，不重新注入初始状态）
+    graph.invoke(None, config=run_config)
+
+    # 读取执行完成后的最新状态
+    final_snapshot = graph.get_state(run_config)
+    state_values = final_snapshot.values
+
+    if state_values.get("final_recommendations"):
+        # 流程已完成（action="continue"）：返回大模型评分与推荐结果
+        print(f"[/api/workflow/feedback] 流程完成，返回最终推荐结果 {len(state_values['final_recommendations'])} 篇")
+        print(f"{'*' * 60}\n")
+        return {
+            "step":            "final",
+            "recommendations": _serialize_papers(state_values["final_recommendations"]),
+        }
+    else:
+        # 流程再次暂停于断点（action="research"）：返回新一轮候选论文
+        print(f"[/api/workflow/feedback] 重新检索完成，返回新候选论文 {len(state_values.get('candidate_papers', []))} 篇")
+        print(f"{'*' * 60}\n")
+        return {
+            "step":     "review",
+            "keywords": state_values.get("keywords", []),
+            "papers":   _serialize_papers(state_values.get("candidate_papers", [])),
+        }

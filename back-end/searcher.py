@@ -97,7 +97,7 @@ def _process_paper(paper: dict, user_vec) -> dict | None:
         return None
     try:
         paper_vec = embed_text(abstract_text)
-        sim = compute_similarity(user_vec, paper_vec)
+        sim = float(compute_similarity(user_vec, paper_vec))
     except Exception as e:
         print(f"处理出错: {e}")
         return None
