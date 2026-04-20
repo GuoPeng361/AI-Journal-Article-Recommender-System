@@ -247,7 +247,7 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
           columns={columns}
           dataSource={papers}
           rowSelection={rowSelection}
-          pagination={{ pageSize: 10, showSizeChanger: false }}
+          pagination={{ pageSize: 30, showSizeChanger: false }}
           scroll={{ x: 800 }}
           size="middle"
           loading={loading}
