@@ -102,16 +102,27 @@ def _process_paper(paper: dict, user_vec) -> dict | None:
         print(f"处理出错: {e}")
         return None
 
+    oa_info    = paper.get("open_access") or {}
+    source_info = ((paper.get("primary_location") or {}).get("source") or {})
+    apc_list   = source_info.get("apc_prices") or []
+    apc_str    = (
+        ", ".join(f"{a['price']} {a['currency']}" for a in apc_list if a.get("price"))
+        if apc_list else "N/A"
+    )
+
     return {
         "title":            paper.get("title"),
         "id":               paper.get("id"),
         "year":             paper.get("publication_year"),
         "Abstract":         abstract_text,
         "Publication Date": paper.get("publication_date", "N/A"),
-        "Journal Name":     ((paper.get("primary_location") or {}).get("source") or {}).get("display_name", "N/A"),
+        "Journal Name":     source_info.get("display_name", "N/A"),
         "Journal Type":     paper.get("type") or paper.get("type_crossref") or "N/A",
         "Citations":        paper.get("cited_by_count", 0),
         "similarity":       sim,
+        "is_oa":            oa_info.get("is_oa", False),
+        "oa_status":        oa_info.get("oa_status", "unknown"),
+        "apc":              apc_str,
     }
 
 

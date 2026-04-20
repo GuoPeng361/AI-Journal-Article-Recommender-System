@@ -4,7 +4,8 @@ import {
   Typography, Divider, Tooltip, message, Row, Col
 } from 'antd'
 import {
-  PlusOutlined, ReloadOutlined, RocketOutlined, CloseOutlined
+  PlusOutlined, ReloadOutlined, RocketOutlined, CloseOutlined,
+  UnlockOutlined, LockOutlined, DollarOutlined
 } from '@ant-design/icons'
 
 const { Title, Text } = Typography
@@ -15,6 +16,16 @@ const ZONE_COLOR_MAP = {
   '2区': 'orange',
   '3区': 'blue',
   '4区': 'default',
+}
+
+// OA 状态对应的 Tag 颜色与标签文字
+const OA_STATUS_MAP = {
+  gold:    { color: 'gold',    label: 'Gold OA' },
+  hybrid:  { color: 'cyan',    label: 'Hybrid OA' },
+  bronze:  { color: 'orange',  label: 'Bronze OA' },
+  green:   { color: 'green',   label: 'Green OA' },
+  closed:  { color: 'default', label: '订阅制' },
+  unknown: { color: 'default', label: '未知' },
 }
 
 export default function Step2Review({ loading, keywords, papers, onResearch, onContinue }) {
@@ -142,6 +153,32 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
       align: 'center',
       render: (val) => (
         <Tag color="geekblue">{val ?? '-'}</Tag>
+      ),
+    },
+    {
+      title: 'OA 状态',
+      dataIndex: 'oa_status',
+      key: 'oa_status',
+      width: 110,
+      align: 'center',
+      render: (status, record) => {
+        const cfg = OA_STATUS_MAP[status] || OA_STATUS_MAP['unknown']
+        const icon = record.is_oa
+          ? <UnlockOutlined style={{ marginRight: 3 }} />
+          : <LockOutlined style={{ marginRight: 3 }} />
+        return <Tag color={cfg.color}>{icon}{cfg.label}</Tag>
+      },
+    },
+    {
+      title: 'APC 费用',
+      dataIndex: 'apc',
+      key: 'apc',
+      width: 130,
+      align: 'center',
+      render: (val) => (
+        val && val !== 'N/A'
+          ? <Tag icon={<DollarOutlined />} color="purple">{val}</Tag>
+          : <Tag color="default">N/A</Tag>
       ),
     },
     {

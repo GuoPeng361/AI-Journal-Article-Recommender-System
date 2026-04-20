@@ -1,5 +1,15 @@
 import { Card, Button, Typography, Tag, Space, Empty, Divider, Badge } from 'antd'
-import { TrophyOutlined, RedoOutlined, StarFilled } from '@ant-design/icons'
+import { TrophyOutlined, RedoOutlined, StarFilled, UnlockOutlined, LockOutlined, DollarOutlined } from '@ant-design/icons'
+
+// OA 状态对应的配置
+const OA_STATUS_MAP = {
+  gold:    { color: 'gold',    label: 'Gold OA' },
+  hybrid:  { color: 'cyan',    label: 'Hybrid OA' },
+  bronze:  { color: 'orange',  label: 'Bronze OA' },
+  green:   { color: 'green',   label: 'Green OA' },
+  closed:  { color: 'default', label: '订阅制' },
+  unknown: { color: 'default', label: '未知' },
+}
 
 const { Title, Text, Paragraph } = Typography
 
@@ -103,6 +113,38 @@ export default function Step3Result({ recommendations, onReset }) {
                   </Text>
                 </div>
               </div>
+
+              {/* ===== 期刊指标标签行 ===== */}
+              <Space wrap size={[6, 6]}>
+                {item['中科院分区'] && item['中科院分区'] !== 'N/A' && (
+                  <Tag color={{ '1区': 'red', '2区': 'orange', '3区': 'blue', '4区': 'default' }[item['中科院分区']] || 'default'}>
+                    中科院 {item['中科院分区']}
+                  </Tag>
+                )}
+                {item['JCR分区'] && item['JCR分区'] !== 'N/A' && (
+                  <Tag color="geekblue">JCR {item['JCR分区']}</Tag>
+                )}
+                {item['2023影响因子'] && item['2023影响因子'] !== 'N/A' && (
+                  <Tag color="volcano">IF {item['2023影响因子']}</Tag>
+                )}
+                {/* OA 状态 */}
+                {(() => {
+                  const status = item['oa_status'] || 'unknown'
+                  const cfg = OA_STATUS_MAP[status] || OA_STATUS_MAP['unknown']
+                  return (
+                    <Tag color={cfg.color}>
+                      {item['is_oa']
+                        ? <UnlockOutlined style={{ marginRight: 3 }} />
+                        : <LockOutlined style={{ marginRight: 3 }} />}
+                      {cfg.label}
+                    </Tag>
+                  )
+                })()}
+                {/* APC 费用 */}
+                {item['apc'] && item['apc'] !== 'N/A' && (
+                  <Tag icon={<DollarOutlined />} color="purple">{item['apc']}</Tag>
+                )}
+              </Space>
 
               <Divider style={{ margin: '4px 0' }} />
 
