@@ -20,8 +20,11 @@ from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from typing_extensions import TypedDict
 
+import json
+
 from embedder import extract_keywords, embed_text, compute_similarity
 from searcher import search_openalex, enrich_with_journal_info, _process_paper
+from scorer import get_client
 from config import TOP_K_PAPERS, ARK_BASE_URL, ARK_MODEL, get_ark_api_key
 
 
@@ -45,71 +48,58 @@ class RecommenderState(TypedDict):
 
 def doubao_evaluate_and_sort(abstract: str, papers: list[dict]) -> list[dict]:
     """
-    [占位 Mock] 调用豆包大模型对候选论文进行评分和排序。
-
-    实际接入时，请将下方注释的 SDK 调用代码取消注释并填写完整逻辑。
-    参考文档：https://www.volcengine.com/docs/82379/1399008
+    调用豆包大模型对候选论文进行评分和排序。
 
     返回格式（在原 paper 字段基础上追加）：
-        llm_score (float):             大模型评分，0-10 分
-        recommendation_reason (str):   大模型输出的推荐理由
+        Total Score (float):  大模型综合评分，0-100 分
+        Reason (str):         大模型输出的中文推荐理由
     """
-    # ── 真实 SDK 调用示例（取消注释后填入实际解析逻辑）──────────────────────
-    # import json
-    # from volcenginesdkarkruntime import Ark
-    #
-    # client = Ark(api_key=get_ark_api_key(), base_url=ARK_BASE_URL)
-    #
-    # papers_summary = "\n".join(
-    #     f"[{i+1}] 标题: {p.get('title', 'N/A')}\n"
-    #     f"    摘要: {p.get('Abstract', '')[:300]}..."
-    #     for i, p in enumerate(papers)
-    # )
-    # prompt = f"""你是一位学术期刊推荐专家。
-    # 用户摘要：
-    # {abstract}
-    #
-    # 以下是候选论文（已按语义相似度初步排序）：
-    # {papers_summary}
-    #
-    # 请为每篇论文打分（0-10 分），并给出简短的推荐理由。
-    # 以 JSON 数组返回，格式：[{{"index": 1, "score": 8.5, "reason": "..."}}]
-    # 只返回 JSON，不要其他内容。"""
-    #
-    # response = client.chat.completions.create(
-    #     model=ARK_MODEL,
-    #     messages=[{"role": "user", "content": prompt}],
-    # )
-    # raw = response.choices[0].message.content.strip()
-    # scores = json.loads(raw)   # [{"index": 1, "score": ..., "reason": ...}, ...]
-    #
-    # result = []
-    # for item in scores:
-    #     idx = item["index"] - 1
-    #     if 0 <= idx < len(papers):
-    #         enriched = dict(papers[idx])
-    #         enriched["llm_score"] = item["score"]
-    #         enriched["recommendation_reason"] = item["reason"]
-    #         result.append(enriched)
-    # result.sort(key=lambda x: x.get("llm_score", 0), reverse=True)
-    # return result
-    # ─────────────────────────────────────────────────────────────────────────
+    papers_summary = "\n".join(
+        f"[{i+1}] 标题: {p.get('title', 'N/A')}\n"
+        f"    期刊: {p.get('Journal Name', 'N/A')}\n"
+        f"    中科院分区: {p.get('中科院分区', 'N/A')}\n"
+        f"    JCR分区: {p.get('JCR分区', 'N/A')}\n"
+        f"    2023影响因子: {p.get('2023影响因子', 'N/A')}\n"
+        f"    被引量: {p.get('Citations', 0)}\n"
+        f"    摘要: {str(p.get('Abstract', ''))[:400]}"
+        for i, p in enumerate(papers)
+    )
 
-    # Mock 实现：按现有相似度降序，附加模拟评分
+    prompt = (
+        f"你是一位学术期刊推荐专家。请根据用户的论文摘要，对以下候选论文的目标期刊进行综合评分和推荐理由分析。\n\n"
+        f"用户摘要：\n{abstract}\n\n"
+        f"候选论文列表：\n{papers_summary}\n\n"
+        "请为每篇论文的目标期刊打综合评分（0-100分，结合期刊质量与主题匹配度），"
+        "并给出简短的中文推荐理由（说明该期刊与用户研究方向的匹配程度，50字以内）。\n"
+        "只返回 JSON 数组，不要任何其他内容，格式如下：\n"
+        '[{"index": 1, "score": 85.0, "reason": "该期刊专注于...与您的研究高度匹配"}]'
+    )
+
+    print("[doubao_evaluate_and_sort] 正在调用豆包大模型评分...")
+    response = get_client().chat.completions.create(
+        model=ARK_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    usage = response.usage
+    print(f"[Token 用量 - 期刊评分] 输入: {usage.prompt_tokens}  输出: {usage.completion_tokens}  合计: {usage.total_tokens}")
+
+    raw = response.choices[0].message.content.strip()
+    # 去除可能的 markdown 代码块包裹
+    if raw.startswith("```"):
+        lines = raw.split("\n")
+        raw = "\n".join(lines[1:-1] if lines[-1] == "```" else lines[1:])
+    scores = json.loads(raw)
+
     result = []
-    for i, paper in enumerate(papers):
-        enriched = dict(paper)
-        enriched["llm_score"] = round(max(0.0, 8.5 - i * 0.4), 1)  # 模拟递减评分
-        enriched["recommendation_reason"] = (
-            f"[Mock] 该论文与您的摘要具有较高语义相关性"
-            f"（相似度：{paper.get('similarity', 0):.3f}），"
-            f"发表于《{paper.get('Journal Name', 'N/A')}》，"
-            f"引用数 {paper.get('Citations', 0)}，"
-            f"中科院分区：{paper.get('中科院分区', 'N/A')}。"
-        )
-        result.append(enriched)
+    for item in scores:
+        idx = item["index"] - 1
+        if 0 <= idx < len(papers):
+            enriched = dict(papers[idx])
+            enriched["Total Score"] = item["score"]
+            enriched["Reason"] = item["reason"]
+            result.append(enriched)
 
-    result.sort(key=lambda x: x.get("llm_score", 0), reverse=True)
+    result.sort(key=lambda x: x.get("Total Score", 0), reverse=True)
     return result
 
 

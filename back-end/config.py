@@ -17,11 +17,15 @@ SPECTER_MODEL_NAME = "allenai/specter2_base"
 ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 ARK_MODEL    = "doubao-seed-1-8-251228"
 
+# 可在此处直接填写 API Key（优先级高于环境变量）；留空则从环境变量 ARK_API_KEY 读取
+ARK_API_KEY  = ""
+
 def get_ark_api_key() -> str:
-    key = os.getenv("ARK_API_KEY", "").strip()
+    key = ARK_API_KEY.strip() or os.getenv("ARK_API_KEY", "").strip()
     if not key:
-        print("[错误] 未检测到环境变量 ARK_API_KEY。")
-        print("请在系统环境变量中配置 ARK_API_KEY，配置方法见：https://www.volcengine.com/docs/82379/1399008")
+        print("[错误] 未找到 ARK_API_KEY。")
+        print("请在 config.py 中设置 ARK_API_KEY，或配置同名环境变量。")
+        print("配置方法见：https://www.volcengine.com/docs/82379/1399008")
         sys.exit(1)
     return key
 
@@ -34,8 +38,8 @@ CITATION_RANGES = [
     (1000, 10000),
     (10000, 100000),
 ]
-PER_RANGE_COUNT  = 2   # 每个被引区间最多抓取的论文数
-TOP_K_PAPERS     = 4   # 相似度筛选后保留的论文数
+PER_RANGE_COUNT  = 10   # 每个被引区间最多抓取的论文数
+TOP_K_PAPERS     = 20   # 相似度筛选后保留的论文数
 
 # ── 排序参数 ────────────────────────────────────────────────────────────────
 SIMILARITY_WEIGHT = 5.0  # 加权排序中相似度的权重，可调
