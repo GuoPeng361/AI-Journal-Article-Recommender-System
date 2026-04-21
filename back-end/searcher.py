@@ -95,8 +95,15 @@ def _process_paper(paper: dict, user_vec) -> dict | None:
     abstract_text = reconstruct_abstract(paper.get("abstract_inverted_index"))
     if not abstract_text:
         return None
+
+    # ── 优化2：拼接标题+摘要，符合 SPECTER 模型官方推荐输入格式 ──────────────
+    title_text = paper.get("title") or ""
+    combined_text = f"{title_text} [SEP] {abstract_text}" if title_text else abstract_text
+    # ────────────────────────────────────────────────────────────────────────
+
     try:
-        paper_vec = embed_text(abstract_text)
+        # 使用拼接后的文本计算向量，语义特征更丰富
+        paper_vec = embed_text(combined_text)
         sim = float(compute_similarity(user_vec, paper_vec))
     except Exception as e:
         print(f"处理出错: {e}")
@@ -123,6 +130,9 @@ def _process_paper(paper: dict, user_vec) -> dict | None:
         "is_oa":            oa_info.get("is_oa", False),
         "oa_status":        oa_info.get("oa_status", "unknown"),
         "apc":              apc_str,
+        # ── 优化3A：存入 ISSN-L，供后续精准匹配期刊 ──────────────────────────
+        "issn_l":           source_info.get("issn_l") or "",
+        # ────────────────────────────────────────────────────────────────────
     }
 
 
@@ -137,20 +147,37 @@ def enrich_with_journal_info(papers: list) -> list:
         paper.setdefault("JCR排名",    "N/A")
         paper.setdefault("中科院分区",  "N/A")
 
-    journal_name_map = {}
+    # ── 优化3B：同时建立 ISSN 索引和名称索引 ────────────────────────────────
+    journal_name_map = {}  # 键: 期刊名小写无空格
+    journal_issn_map = {}  # 键: ISSN（如 CSV 含 issn 列则使用）
     try:
         with open(JOURNAL_CSV, mode="r", encoding="utf-8-sig") as f:
             for line in csv.DictReader(f):
-                key = line["journal_name"].lower().replace(" ", "")
-                journal_name_map[key] = line
+                # 名称索引（降级匹配）
+                name_key = line["journal_name"].lower().replace(" ", "")
+                journal_name_map[name_key] = line
+                # ISSN 索引（精准匹配，优先）
+                issn_val = line.get("issn", "").strip()
+                if issn_val:
+                    journal_issn_map[issn_val.lower()] = line
     except FileNotFoundError:
         print(f"[警告] 期刊数据库文件未找到：{JOURNAL_CSV}，将跳过期刊信息补充。")
         return papers
+    # ────────────────────────────────────────────────────────────────────────
 
     for paper in papers:
-        key = paper["Journal Name"].lower().replace(" ", "")
-        if key in journal_name_map:
-            row = journal_name_map[key]
+        # ── 优化3C：优先 ISSN 精准匹配，失败后降级名称模糊匹配 ───────────────
+        row = None
+        issn_l = paper.get("issn_l", "").strip().lower()
+        if issn_l and issn_l in journal_issn_map:
+            row = journal_issn_map[issn_l]  # ISSN 命中
+        else:
+            name_key = paper["Journal Name"].lower().replace(" ", "")
+            if name_key in journal_name_map:
+                row = journal_name_map[name_key]  # 名称命中
+        # ────────────────────────────────────────────────────────────────────
+
+        if row:
             paper["2023影响因子"] = row["if2023"]
             paper["5年影响因子"]  = row["if5year"]
             paper["JCR分区"]     = row["jcr"]

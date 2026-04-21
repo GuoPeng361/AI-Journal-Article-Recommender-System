@@ -24,7 +24,7 @@ import json
 
 from embedder import extract_keywords, embed_text, compute_similarity
 from searcher import search_openalex, enrich_with_journal_info, _process_paper
-from scorer import get_client
+from scorer import get_client, translate_to_english  # 新增：导入翻译函数
 from config import TOP_K_PAPERS, ARK_BASE_URL, ARK_MODEL, get_ark_api_key
 
 
@@ -121,14 +121,21 @@ def search_node(state: RecommenderState) -> dict:
     abstract = state["abstract"]
     print(f"[search_node] 输入摘要（前100字）：{abstract[:100]}...")
 
+    # ── 优化1：翻译前置 ──────────────────────────────────────────────────────
+    # 若摘要含中文，先翻译为英文，避免 OpenAlex 检索中文关键词召回为空
+    english_abstract = translate_to_english(abstract)
+    print(f"[search_node] 英文摘要（前100字）：{english_abstract[:100]}...")
+    # ────────────────────────────────────────────────────────────────────────
+
     # 优先使用 state 中已有关键词（支持用户修改后重新检索）
     existing_keywords = state.get("keywords")
     if existing_keywords:
         keywords = existing_keywords
         print(f"[search_node] 使用用户提供的关键词：{keywords}")
     else:
-        print("[search_node] 未检测到关键词，开始从摘要中自动提取...")
-        keywords = extract_keywords(abstract)
+        print("[search_node] 未检测到关键词，开始从英文摘要中自动提取...")
+        # 使用英文摘要提取关键词，确保检索词为英文
+        keywords = extract_keywords(english_abstract)
         print(f"[search_node] 关键词提取完成：{keywords}")
 
     # 调用 OpenAlex 检索原始论文列表
@@ -137,8 +144,9 @@ def search_node(state: RecommenderState) -> dict:
     print(f"[search_node] OpenAlex 返回原始论文数：{len(raw_papers)} 篇")
 
     # 计算用户摘要的向量表示，用于后续相似度比较
-    print("[search_node] 正在对用户摘要进行向量化...")
-    user_vec = embed_text(abstract)
+    # 使用英文摘要向量化，与论文向量空间一致
+    print("[search_node] 正在对英文摘要进行向量化...")
+    user_vec = embed_text(english_abstract)
     print("[search_node] 摘要向量化完成")
 
     # 并发向量化每篇论文并计算相似度
