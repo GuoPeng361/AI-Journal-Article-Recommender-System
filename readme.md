@@ -9,31 +9,38 @@
 
 本工具根据您输入的论文摘要，智能推荐**在主题和水平上均合适**的目标期刊，适用于**各学科**论文，对**高水平**论文效果尤佳。
 
+支持**限定目标期刊**范围检索，并在候选论文审核阶段提供本地多维筛选，帮助用户快速聚焦目标期刊。
+
 ### 工作流程
 
 ```
-输入摘要
+输入摘要（+ 可选：限定目标期刊）
    │
    ▼
-① 关键词提取          本地 KeyBERT + SPECTER2 模型，从摘要中自动提取学术关键词
+① 摘要翻译              若含中文，先翻译为英文，避免 OpenAlex 中文召回为空
    │
    ▼
-② OpenAlex 检索       依据关键词跨被引区间并发检索候选论文
+② 关键词提取 & 检索式生成  豆包大模型基于英文摘要生成高召回 OpenAlex 布尔检索式
    │
    ▼
-③ 语义相似度排序       SPECTER2 向量化 + 余弦相似度，筛选 TOP-K 篇候选论文
+③ OpenAlex 并发检索      跨 6 个被引区间并发抓取候选论文；
+                         若指定了目标期刊，自动追加期刊名称过滤条件
    │
    ▼
-④ 补充期刊元数据       从本地 CSV 匹配中科院分区、JCR 分区、影响因子等信息
+④ 去重 & 语义排序        按 OpenAlex ID 去重后，SPECTER2 向量化 + 余弦相似度筛选 TOP-K 篇
    │
    ▼
-⑤ 人工审批（可选）     前端展示候选论文，用户可修改关键词重新检索或直接继续
+⑤ 补充期刊元数据         从本地 CSV 匹配中科院分区、JCR 分区、影响因子等信息
    │
    ▼
-⑥ 豆包大模型评分       结合期刊质量与主题匹配度综合打分，输出中文推荐理由
+⑥ 人工审批（Step 2）     前端展示候选论文；支持按期刊名称、中科院分区本地筛选；
+                         可修改关键词重新检索，或勾选论文后继续
    │
    ▼
-⑦ 返回推荐结果         按综合评分降序展示目标期刊列表
+⑦ 豆包大模型评分         结合期刊质量与主题匹配度综合打分，输出中文推荐理由
+   │
+   ▼
+⑧ 返回推荐结果（Step 3） 按综合评分降序展示目标期刊列表
 ```
 
 ---
@@ -64,7 +71,10 @@ AI-Journal-Recommender/
 └── front-end/
     ├── src/
     │   ├── App.jsx
-    │   ├── components/     # Step1Input / Step2Review / Step3Result
+    │   ├── components/
+    │   │   ├── Step1Input.jsx   # 摘要输入 + 目标期刊输入
+    │   │   ├── Step2Review.jsx  # 候选论文审批 + 本地筛选工具栏
+    │   │   └── Step3Result.jsx  # 最终推荐结果展示
     │   └── services/api.js
     ├── package.json
     └── vite.config.js
@@ -96,14 +106,14 @@ ARK_MODEL    = "doubao-seed-1-8-251228"
 ### 3. 检索参数（可选调整）
 
 ```python
-PER_RANGE_COUNT  = 10    # 每个被引区间最多抓取的论文数
+PER_RANGE_COUNT  = 30    # 每个被引区间最多抓取的论文数（共 6 个区间）
 TOP_K_PAPERS     = 20    # 语义筛选后保留的候选论文数
 SIMILARITY_WEIGHT = 5.0  # 加权排序中相似度的权重
 ```
 
 ### 4. 期刊数据库
 
-`总分区表.csv` 须放置在**项目根目录**（与 `back-end/` 同级），路径已在 `config.py` 中自动解析，无需手动修改。总分区表为23年的，最新的需手动下载替换。
+`总分区表.csv` 须放置在**项目根目录**（与 `back-end/` 同级），路径已在 `config.py` 中自动解析，无需手动修改。总分区表为 2023 年版，最新版本需手动下载替换。
 
 ---
 
@@ -138,12 +148,57 @@ npm run build   # 产物输出至 front-end/dist/
 
 ---
 
+## 功能说明
+
+### Step 1 · 输入摘要
+
+- 粘贴中文或英文摘要（至少 50 字）
+- **限定目标期刊（可选）**：使用标签输入框填写一个或多个期刊名称（例如 `Nature`、`Science`），系统会在 OpenAlex 检索时自动追加期刊过滤条件，仅返回来自这些期刊的论文
+
+### Step 2 · 审核候选论文
+
+- 查看系统召回的 TOP-K 篇语义相关论文，每篇均附带期刊名称、中科院分区、影响因子、OA 状态、APC 费用、文本相似度
+- **本地筛选工具栏**：按期刊名称（多选）、中科院分区（多选）过滤展示结果，不触发任何后端请求
+- **关键词微调**：可增删检索关键词后点击「重新检索」获取新一批候选论文
+- 勾选希望保留的论文后，点击「确认候选，交由 AI 深度评估」进入下一步
+
+### Step 3 · 推荐结果
+
+- 豆包大模型对候选论文来源期刊进行综合评分，输出中文推荐理由
+- 结果按综合分降序排列，展示期刊水平与主题匹配度等维度的评估
+
+---
+
 ## 接口说明
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/api/workflow/start` | 传入摘要，启动推荐流程，返回关键词与候选论文 |
-| POST | `/api/workflow/feedback` | 提交人工审批结果，恢复工作流并返回最终推荐 |
+| POST | `/api/workflow/start` | 传入摘要与目标期刊，启动推荐流程，返回关键词与候选论文 |
+| POST | `/api/workflow/feedback` | 提交人工审批结果（重检索或继续评分），恢复工作流并返回结果 |
+
+### `/api/workflow/start` 请求体
+
+```json
+{
+  "abstract": "论文摘要文本",
+  "target_journals": ["Nature", "Science"]
+}
+```
+
+### `/api/workflow/feedback` 请求体
+
+```json
+{
+  "thread_id": "由 /start 返回的会话 ID",
+  "action": "continue",
+  "keywords": ["keyword1", "keyword2"],
+  "approved_paper_ids": ["https://openalex.org/W..."]
+}
+```
+
+`action` 取值：
+- `"continue"` — 保留当前候选，进入大模型评分阶段
+- `"research"` — 使用更新后的关键词重新检索候选论文
 
 ---
 
@@ -159,7 +214,8 @@ npm run build   # 产物输出至 front-end/dist/
 | keybert | 关键词提取 |
 | volcengine-python-sdk[ark] | 豆包大模型调用 |
 | scikit-learn | 余弦相似度计算 |
-| requests | OpenAlex API 请求 |
+| aiohttp | OpenAlex API 异步请求 |
+| cachetools | 检索结果 TTL 缓存 |
 
 ### 前端
 
@@ -169,4 +225,4 @@ npm run build   # 产物输出至 front-end/dist/
 | Ant Design 5 | 组件库 |
 | Vite 5 | 构建工具 |
 | Tailwind CSS 3 | 原子化样式 |
-| axios | HTTP 请求 |
+| axios | HTTP 请求（各接口独立超时配置） |
