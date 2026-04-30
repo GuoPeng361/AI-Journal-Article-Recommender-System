@@ -1,17 +1,63 @@
 #!/usr/bin/env python
 # coding: utf-8
 """
-searcher.py - OpenAlex 检索、摘要解码、相似度筛选
+searcher.py - OpenAlex 异步检索、摘要解码、相似度筛选与查询扩展
 """
 
-import time
+import asyncio
 import csv
-import requests
+import json
+from typing import Any
 from urllib.parse import quote
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from config import CITATION_RANGES, PER_RANGE_COUNT, TOP_K_PAPERS, JOURNAL_CSV
+import aiohttp
+from cachetools import TTLCache
+from volcenginesdkarkruntime import Ark
+
+from config import ARK_BASE_URL, ARK_MODEL, CITATION_RANGES, JOURNAL_CSV, PER_RANGE_COUNT, get_ark_api_key
 from embedder import extract_keywords, embed_text, compute_similarity
+
+
+# ── 本地缓存（避免重复外部请求）──────────────────────────────────────────────
+OPENALEX_CACHE: TTLCache = TTLCache(maxsize=256, ttl=1800)
+QUERY_EXPANSION_CACHE: TTLCache = TTLCache(maxsize=256, ttl=1800)
+
+
+# ── Ark 客户端（用于 Query 扩展）────────────────────────────────────────────
+_sync_ark_client: Ark | None = None
+
+try:
+    from volcenginesdkarkruntime import AsyncArk
+except ImportError:
+    AsyncArk = None
+
+_async_ark_client = None
+
+
+def _get_sync_ark_client() -> Ark:
+    global _sync_ark_client
+    if _sync_ark_client is None:
+        _sync_ark_client = Ark(base_url=ARK_BASE_URL, api_key=get_ark_api_key())
+    return _sync_ark_client
+
+
+def _get_async_ark_client():
+    global _async_ark_client
+    if AsyncArk is None:
+        return None
+    if _async_ark_client is None:
+        _async_ark_client = AsyncArk(base_url=ARK_BASE_URL, api_key=get_ark_api_key())
+    return _async_ark_client
+
+
+async def _ark_chat_async(messages: list[dict[str, str]], model: str = ARK_MODEL):
+    """优先走异步 SDK；若环境不支持则自动退化为线程池执行同步调用。"""
+    async_client = _get_async_ark_client()
+    if async_client is not None:
+        return await async_client.chat.completions.create(model=model, messages=messages)
+
+    sync_client = _get_sync_ark_client()
+    return await asyncio.to_thread(sync_client.chat.completions.create, model=model, messages=messages)
 
 
 # ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -27,25 +73,148 @@ def reconstruct_abstract(abstract_inverted_index: dict) -> str:
     return " ".join(positions[i] for i in sorted(positions))
 
 
-def get_with_retries(url: str, retries: int = 3, backoff: int = 2):
-    """带重试机制的 HTTP GET"""
-    for attempt in range(retries):
+def _strip_markdown_json_block(raw_text: str) -> str:
+    """去除模型输出中可能包裹的 markdown 代码块。"""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+    return text.strip()
+
+
+def _build_query_from_keywords(keywords: list[str]) -> str:
+    """将关键词列表转换为 OpenAlex 布尔检索表达式。"""
+    cleaned = [kw.strip() for kw in keywords if kw and kw.strip()]
+    if not cleaned:
+        return ""
+
+    quoted = [f'"{kw}"' for kw in cleaned]
+    if len(quoted) == 1:
+        return quoted[0]
+    if len(quoted) == 2:
+        return f"({quoted[0]} AND {quoted[1]})"
+    return f"(({quoted[0]} AND {quoted[1]}) OR ({' OR '.join(quoted[2:])}))"
+
+
+def build_query_from_keywords(keywords: list[str]) -> str:
+    """对外暴露：将关键词列表转换为 OpenAlex 布尔检索表达式。"""
+    return _build_query_from_keywords(keywords)
+
+
+async def generate_openalex_query(user_abstract: str) -> tuple[str, list[str]]:
+    """
+    使用大模型基于用户摘要生成 OpenAlex 布尔检索式。
+    返回：(query_expression, keywords_for_ui)
+    """
+    cache_key = user_abstract.strip()
+    if cache_key in QUERY_EXPANSION_CACHE:
+        cached_query, cached_keywords = QUERY_EXPANSION_CACHE[cache_key]
+        return str(cached_query), list(cached_keywords)
+
+    # 兜底策略同样坚持“高召回 + 最多 1 个 AND”
+    fallback_keywords = extract_keywords(user_abstract, top_n=4)
+    fallback_concepts = fallback_keywords[:2] if fallback_keywords else []
+    fallback_query = _build_query_from_keywords(fallback_concepts)
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是 OpenAlex 学术检索策略专家。你的最高目标是：初筛高召回（优先找回数百篇候选），而不是高精确。"
+                "请严格执行以下硬规则，任何一条都不得违反：\n"
+                "1) 只允许保留 1-2 个宏观学术概念；必须忽略细节词（量表名、缩写细枝末节、长方法名、局部变量）。\n"
+                "2) 每个概念只做同义扩展，用 OR 连接。\n"
+                "3) 全部检索式中 AND 的数量绝对不能超过 1 个。\n"
+                "4) 若只有 1 个概念，禁止使用 AND。\n"
+                "5) 检索式必须短、泛化、可扩展，禁止三重以上概念串联。\n"
+                "6) 若你犹豫，请选择更宽松、更泛化的词，不要选择更具体的词。\n"
+                "输出必须是 JSON，且仅输出 JSON，不要 markdown，不要解释。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                "请基于下面摘要生成高召回 OpenAlex 检索式。"
+                "请先内部完成概念抽象，但最终只输出 JSON。\n\n"
+                "JSON 格式必须严格为：\n"
+                "{\n"
+                '  "concepts": ["概念1", "概念2(可选)"],\n'
+                '  "keywords": ["同义词1", "同义词2", "同义词3"],\n'
+                '  "query": "(\"...\" OR \"...\") AND (\"...\" OR \"...\")"\n'
+                "}\n\n"
+                "其中 concepts 长度只能是 1 或 2。query 中 AND 只能出现 0 或 1 次。\n\n"
+                f"用户摘要：\n{user_abstract}"
+            ),
+        },
+    ]
+
+    try:
+        completion = await _ark_chat_async(messages)
+        raw = completion.choices[0].message.content
+        payload = json.loads(_strip_markdown_json_block(raw))
+
+        query = str(payload.get("query", "")).strip()
+        keywords = [str(x).strip() for x in payload.get("keywords", []) if str(x).strip()]
+        concepts = [str(x).strip() for x in payload.get("concepts", []) if str(x).strip()]
+
+        # 代码层二次防线：强制裁剪为最多 2 个核心概念，避免模型输出过拟合长尾表达
+        concepts = concepts[:2]
+
+        # 若模型返回的 query 不满足规则，优先按 concepts 重建，保证 AND <= 1
+        and_count = query.upper().count(" AND ") if query else 0
+        if and_count > 1 or not query:
+            query = _build_query_from_keywords(concepts)
+
+        # 若仍为空，再用关键词前两个兜底重建
+        if not query:
+            query = _build_query_from_keywords(keywords[:2])
+
+        # 若关键词缺失，回填为 concepts（用于前端编辑）
+        if not keywords:
+            keywords = concepts
+
+        # 最终兜底：关键词也限制为前 4 个，防止前端被细粒度词污染
+        keywords = keywords[:4]
+
+        if not query:
+            query = fallback_query
+        if not keywords:
+            keywords = fallback_concepts or fallback_keywords
+    except Exception as e:
+        print(f"[generate_openalex_query] LLM 扩展失败，使用关键词兜底：{e}")
+        query = fallback_query
+        keywords = fallback_concepts or fallback_keywords
+
+    QUERY_EXPANSION_CACHE[cache_key] = (query, keywords)
+    return query, keywords
+
+
+async def _get_with_retries(session: aiohttp.ClientSession, url: str, retries: int = 3, backoff: float = 1.5):
+    """带重试机制的异步 HTTP GET。"""
+    for attempt in range(1, retries + 1):
         try:
-            response = requests.get(url, timeout=10)
-            if response.status_code == 200:
-                return response
-            print(f"请求失败 (状态码 {response.status_code})，重试中...")
-        except requests.exceptions.RequestException as e:
+            async with session.get(url) as response:
+                if response.status == 200:
+                    return await response.json()
+                print(f"请求失败 (状态码 {response.status})，第 {attempt}/{retries} 次重试...")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             print(f"请求异常：{e}，重试中...")
-        time.sleep(backoff * (attempt + 1))
+        await asyncio.sleep(backoff * attempt)
     print(f"最终请求失败：{url}")
     return None
 
 
 # ── OpenAlex 检索 ─────────────────────────────────────────────────────────────
 
-def _fetch_range_results(query_encoded: str, min_cite: int, max_cite: int, per_range_count: int) -> list:
-    """抓取单个被引区间的论文列表"""
+async def _fetch_range_results(
+    session: aiohttp.ClientSession,
+    query_encoded: str,
+    min_cite: int,
+    max_cite: int,
+    per_range_count: int,
+) -> list[dict[str, Any]]:
+    """抓取单个被引区间的论文列表。"""
     cite_filter = f"{min_cite}-{max_cite}" if max_cite else f">{min_cite - 1}"
     url = (
         f"https://api.openalex.org/works"
@@ -53,38 +222,40 @@ def _fetch_range_results(query_encoded: str, min_cite: int, max_cite: int, per_r
         f"cited_by_count:{cite_filter}"
         f"&per-page={per_range_count}"
     )
-    response = get_with_retries(url)
-    return response.json().get("results", []) if response else []
+    data = await _get_with_retries(session, url)
+    return data.get("results", []) if data else []
 
 
-def search_openalex(keywords: list[str], per_range_count: int = PER_RANGE_COUNT) -> list:
-    """
-    并发抓取各被引区间论文。
-    前2个关键词用 AND 精准匹配，其余用 OR 扩展召回。
-    """
-    if len(keywords) >= 2:
-        core = " AND ".join(keywords[:2])
-        rest = keywords[2:]
-        query = f"({core}) OR ({' OR '.join(rest)})" if rest else core
-    else:
-        query = " AND ".join(keywords)
+async def search_openalex_async(query_expression: str, per_range_count: int = PER_RANGE_COUNT) -> list[dict[str, Any]]:
+    """异步并发抓取各被引区间论文，并对相同检索式做 TTL 缓存。"""
+    query = query_expression.strip()
+    if not query:
+        return []
+
+    cache_key = f"{query}|{per_range_count}"
+    if cache_key in OPENALEX_CACHE:
+        # 返回副本，避免调用方误改缓存内容
+        return [dict(p) for p in OPENALEX_CACHE[cache_key]]
 
     query_encoded = quote(query)
-    all_results = []
+    timeout = aiohttp.ClientTimeout(total=20)
+    connector = aiohttp.TCPConnector(limit=32)
 
-    with ThreadPoolExecutor(max_workers=len(CITATION_RANGES)) as executor:
-        futures = [
-            executor.submit(_fetch_range_results, query_encoded, mn, mx, per_range_count)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        tasks = [
+            _fetch_range_results(session, query_encoded, mn, mx, per_range_count)
             for mn, mx in CITATION_RANGES
         ]
-        for future in as_completed(futures):
-            try:
-                results = future.result()
-                if results:
-                    all_results.extend(results)
-            except Exception as e:
-                print(f"某个区间下载出错: {e}")
+        responses = await asyncio.gather(*tasks, return_exceptions=True)
 
+    all_results: list[dict[str, Any]] = []
+    for item in responses:
+        if isinstance(item, Exception):
+            print(f"某个区间下载出错: {item}")
+            continue
+        all_results.extend(item)
+
+    OPENALEX_CACHE[cache_key] = list(all_results)
     return all_results
 
 
@@ -187,29 +358,3 @@ def enrich_with_journal_info(papers: list) -> list:
     return papers
 
 
-# ── 主检索流程 ────────────────────────────────────────────────────────────────
-
-def online_similar_search(user_abstract: str, top_k: int = TOP_K_PAPERS, max_workers: int = 8) -> list:
-    """
-    完整检索流程：关键词提取 → OpenAlex 抓取 → 相似度计算 → Top-K 筛选
-    """
-    keywords = extract_keywords(user_abstract, top_n=4)
-    print(f"\n【提取关键词】: {keywords}")
-
-    papers = search_openalex(keywords)
-    if not papers:
-        print("未从 OpenAlex 获取到相关论文。")
-        return []
-
-    user_vec = embed_text(user_abstract)
-    results = []
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_process_paper, p, user_vec) for p in papers]
-        for future in as_completed(futures):
-            result = future.result()
-            if result:
-                results.append(result)
-
-    results.sort(key=lambda x: x["similarity"], reverse=True)
-    return results[:top_k]

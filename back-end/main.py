@@ -8,9 +8,9 @@ AI 期刊推荐系统：基于人工审批（Human-in-the-loop）的前后端分
 # 必须最先执行，设置 HuggingFace 镜像（须在导入 transformers 前生效）
 import config  # noqa: F401
 
+import asyncio
 import uuid
 from typing import Any
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,12 +20,16 @@ from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from typing_extensions import TypedDict
 
-import json
-
-from embedder import extract_keywords, embed_text, compute_similarity
-from searcher import search_openalex, enrich_with_journal_info, _process_paper
-from scorer import get_client, translate_to_english  # 新增：导入翻译函数
-from config import TOP_K_PAPERS, ARK_BASE_URL, ARK_MODEL, get_ark_api_key
+from embedder import embed_text
+from searcher import (
+    _process_paper,
+    build_query_from_keywords,
+    enrich_with_journal_info,
+    generate_openalex_query,
+    search_openalex_async,
+)
+from scorer import batch_score_and_rank, translate_to_english
+from config import TOP_K_PAPERS
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -36,6 +40,7 @@ class RecommenderState(TypedDict):
     """推荐工作流的完整状态，贯穿整个 LangGraph 生命周期"""
     abstract: str                      # 用户初始输入的摘要
     keywords: list[str]                # 提取出的或用户修改后的关键词
+    search_query: str                  # 最终用于 OpenAlex 的布尔检索式
     candidate_papers: list[dict]       # 初步检索并补充了信息的论文列表
     approved_paper_ids: list[str]      # 前端审批后保留的论文 ID
     user_action: str                   # 前端审批动作："continue" 或 "research"
@@ -46,68 +51,21 @@ class RecommenderState(TypedDict):
 # 2. 豆包大模型调用占位函数（Mock，可替换为真实 SDK 实现）
 # ══════════════════════════════════════════════════════════════════════════════
 
-def doubao_evaluate_and_sort(abstract: str, papers: list[dict]) -> list[dict]:
-    """
-    调用豆包大模型对候选论文进行评分和排序。
-
-    返回格式（在原 paper 字段基础上追加）：
-        Total Score (float):  大模型综合评分，0-100 分
-        Reason (str):         大模型输出的中文推荐理由
-    """
-    papers_summary = "\n".join(
-        f"[{i+1}] 标题: {p.get('title', 'N/A')}\n"
-        f"    期刊: {p.get('Journal Name', 'N/A')}\n"
-        f"    中科院分区: {p.get('中科院分区', 'N/A')}\n"
-        f"    JCR分区: {p.get('JCR分区', 'N/A')}\n"
-        f"    2023影响因子: {p.get('2023影响因子', 'N/A')}\n"
-        f"    被引量: {p.get('Citations', 0)}\n"
-        f"    摘要: {str(p.get('Abstract', ''))[:400]}"
-        for i, p in enumerate(papers)
+async def doubao_evaluate_and_sort(abstract: str, papers: list[dict]) -> list[dict]:
+    """调用批量 CoT 评分逻辑并按综合分返回结果。"""
+    return await batch_score_and_rank(
+        papers=papers,
+        user_abstract=abstract,
+        batch_size=10,
+        max_concurrency=3,
     )
-
-    prompt = (
-        f"你是一位学术期刊推荐专家。请根据用户的论文摘要，对以下候选论文的目标期刊进行综合评分和推荐理由分析。\n\n"
-        f"用户摘要：\n{abstract}\n\n"
-        f"候选论文列表：\n{papers_summary}\n\n"
-        "请为每篇论文的目标期刊打综合评分（0-100分，结合期刊质量与主题匹配度），"
-        "并给出简短的中文推荐理由（说明该期刊与用户研究方向的匹配程度，50字以内）。\n"
-        "只返回 JSON 数组，不要任何其他内容，格式如下：\n"
-        '[{"index": 1, "score": 85.0, "reason": "该期刊专注于...与您的研究高度匹配"}]'
-    )
-
-    print("[doubao_evaluate_and_sort] 正在调用豆包大模型评分...")
-    response = get_client().chat.completions.create(
-        model=ARK_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    usage = response.usage
-    print(f"[Token 用量 - 期刊评分] 输入: {usage.prompt_tokens}  输出: {usage.completion_tokens}  合计: {usage.total_tokens}")
-
-    raw = response.choices[0].message.content.strip()
-    # 去除可能的 markdown 代码块包裹
-    if raw.startswith("```"):
-        lines = raw.split("\n")
-        raw = "\n".join(lines[1:-1] if lines[-1] == "```" else lines[1:])
-    scores = json.loads(raw)
-
-    result = []
-    for item in scores:
-        idx = item["index"] - 1
-        if 0 <= idx < len(papers):
-            enriched = dict(papers[idx])
-            enriched["Total Score"] = item["score"]
-            enriched["Reason"] = item["reason"]
-            result.append(enriched)
-
-    result.sort(key=lambda x: x.get("Total Score", 0), reverse=True)
-    return result
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 3. LangGraph 节点定义 (Nodes)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def search_node(state: RecommenderState) -> dict:
+async def search_node(state: RecommenderState) -> dict:
     """
     检索节点：
     1. 若 state 中无关键词则自动从摘要提取，否则沿用用户修改后的关键词
@@ -123,7 +81,7 @@ def search_node(state: RecommenderState) -> dict:
 
     # ── 优化1：翻译前置 ──────────────────────────────────────────────────────
     # 若摘要含中文，先翻译为英文，避免 OpenAlex 检索中文关键词召回为空
-    english_abstract = translate_to_english(abstract)
+    english_abstract = await translate_to_english(abstract)
     print(f"[search_node] 英文摘要（前100字）：{english_abstract[:100]}...")
     # ────────────────────────────────────────────────────────────────────────
 
@@ -131,36 +89,36 @@ def search_node(state: RecommenderState) -> dict:
     existing_keywords = state.get("keywords")
     if existing_keywords:
         keywords = existing_keywords
+        query_expression = build_query_from_keywords(keywords)
         print(f"[search_node] 使用用户提供的关键词：{keywords}")
+        print(f"[search_node] 由关键词生成检索式：{query_expression}")
     else:
-        print("[search_node] 未检测到关键词，开始从英文摘要中自动提取...")
-        # 使用英文摘要提取关键词，确保检索词为英文
-        keywords = extract_keywords(english_abstract)
-        print(f"[search_node] 关键词提取完成：{keywords}")
+        print("[search_node] 未检测到关键词，开始基于大模型扩展 OpenAlex 检索式...")
+        query_expression, keywords = await generate_openalex_query(english_abstract)
+        print(f"[search_node] 检索式生成完成：{query_expression}")
+        print(f"[search_node] 关键词（用于前端可编辑展示）：{keywords}")
 
     # 调用 OpenAlex 检索原始论文列表
-    print(f"[search_node] 正在调用 OpenAlex 检索，关键词：{keywords}")
-    raw_papers = search_openalex(keywords)
+    print(f"[search_node] 正在调用 OpenAlex 检索，query={query_expression}")
+    raw_papers = await search_openalex_async(query_expression)
     print(f"[search_node] OpenAlex 返回原始论文数：{len(raw_papers)} 篇")
 
     # 计算用户摘要的向量表示，用于后续相似度比较
     # 使用英文摘要向量化，与论文向量空间一致
     print("[search_node] 正在对英文摘要进行向量化...")
-    user_vec = embed_text(english_abstract)
+    user_vec = await asyncio.to_thread(embed_text, english_abstract)
     print("[search_node] 摘要向量化完成")
 
     # 并发向量化每篇论文并计算相似度
     print(f"[search_node] 正在并发计算 {len(raw_papers)} 篇论文的相似度...")
     processed: list[dict] = []
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        futures = {
-            executor.submit(_process_paper, paper, user_vec): paper
-            for paper in raw_papers
-        }
-        for future in as_completed(futures):
-            result = future.result()
-            if result is not None:
-                processed.append(result)
+    tasks = [asyncio.to_thread(_process_paper, paper, user_vec) for paper in raw_papers]
+    for result in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(result, Exception):
+            print(f"[search_node] 单篇处理异常：{result}")
+            continue
+        if result is not None:
+            processed.append(result)
 
     print(f"[search_node] 有效论文（含摘要）数：{len(processed)} 篇")
 
@@ -180,6 +138,7 @@ def search_node(state: RecommenderState) -> dict:
 
     return {
         "keywords": keywords,
+        "search_query": query_expression,
         "candidate_papers": candidate_papers,
     }
 
@@ -200,7 +159,7 @@ def human_review_node(state: RecommenderState) -> dict:
     pass
 
 
-def llm_eval_node(state: RecommenderState) -> dict:
+async def llm_eval_node(state: RecommenderState) -> dict:
     """
     大模型评估节点：
     1. 根据用户审批保留的论文 ID 过滤候选论文（未指定则保留全部）
@@ -225,11 +184,11 @@ def llm_eval_node(state: RecommenderState) -> dict:
 
     # 调用大模型评分（当前为 Mock，可替换为上方注释的真实 SDK 调用）
     print("[llm_eval_node] 正在调用豆包大模型进行评分排序...")
-    final_recommendations = doubao_evaluate_and_sort(state["abstract"], filtered_papers)
+    final_recommendations = await doubao_evaluate_and_sort(state["abstract"], filtered_papers)
     print(f"[llm_eval_node] 评分完成，最终推荐结果 {len(final_recommendations)} 篇：")
     for i, r in enumerate(final_recommendations):
         print(
-            f"  [{i+1}] 评分={r.get('llm_score', 'N/A')} "
+            f"  [{i+1}] 总分={r.get('Total Score', 'N/A')} "
             f"| 期刊={r.get('Journal Name', 'N/A')} "
             f"| 标题={str(r.get('title', 'N/A'))[:50]}"
         )
@@ -378,7 +337,7 @@ async def start_workflow(req: StartRequest):
     print(f"[/api/workflow/start] 摘要（前100字）：{req.abstract[:100]}...")
 
     # 启动图，graph.invoke 会在断点处自动暂停并返回
-    graph.invoke({"abstract": req.abstract}, config=run_config)
+    await graph.ainvoke({"abstract": req.abstract}, config=run_config)
 
     # 读取断点处的最新状态快照
     snapshot = graph.get_state(run_config)
@@ -453,7 +412,7 @@ async def submit_feedback(req: FeedbackRequest):
     print("[/api/workflow/feedback] state 更新完成，准备恢复图执行...")
 
     # 从当前断点恢复执行（传 None 表示继续，不重新注入初始状态）
-    graph.invoke(None, config=run_config)
+    await graph.ainvoke(None, config=run_config)
 
     # 读取执行完成后的最新状态
     final_snapshot = graph.get_state(run_config)
@@ -476,3 +435,14 @@ async def submit_feedback(req: FeedbackRequest):
             "keywords": state_values.get("keywords", []),
             "papers":   _serialize_papers(state_values.get("candidate_papers", [])),
         }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=False,
+    )
