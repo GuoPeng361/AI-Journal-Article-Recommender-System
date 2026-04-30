@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
@@ -39,6 +39,7 @@ from config import TOP_K_PAPERS
 class RecommenderState(TypedDict):
     """推荐工作流的完整状态，贯穿整个 LangGraph 生命周期"""
     abstract: str                      # 用户初始输入的摘要
+    target_journals: list[str]         # 用户指定的目标期刊（可选）
     keywords: list[str]                # 提取出的或用户修改后的关键词
     search_query: str                  # 最终用于 OpenAlex 的布尔检索式
     candidate_papers: list[dict]       # 初步检索并补充了信息的论文列表
@@ -77,7 +78,9 @@ async def search_node(state: RecommenderState) -> dict:
     print("[search_node] ▶ 节点启动")
 
     abstract = state["abstract"]
+    target_journals = [j.strip() for j in state.get("target_journals", []) if j and j.strip()]
     print(f"[search_node] 输入摘要（前100字）：{abstract[:100]}...")
+    print(f"[search_node] 目标期刊过滤：{target_journals if target_journals else '（未指定）'}")
 
     # ── 优化1：翻译前置 ──────────────────────────────────────────────────────
     # 若摘要含中文，先翻译为英文，避免 OpenAlex 检索中文关键词召回为空
@@ -100,7 +103,7 @@ async def search_node(state: RecommenderState) -> dict:
 
     # 调用 OpenAlex 检索原始论文列表
     print(f"[search_node] 正在调用 OpenAlex 检索，query={query_expression}")
-    raw_papers = await search_openalex_async(query_expression)
+    raw_papers = await search_openalex_async(query_expression, target_journals=target_journals)
     print(f"[search_node] OpenAlex 返回原始论文数：{len(raw_papers)} 篇")
 
     # 计算用户摘要的向量表示，用于后续相似度比较
@@ -279,13 +282,14 @@ app.add_middleware(
 
 class StartRequest(BaseModel):
     abstract: str  # 用户输入的论文摘要（支持中英文）
+    target_journals: list[str] = Field(default_factory=list)  # 用户指定的目标期刊（可选）
 
 
 class FeedbackRequest(BaseModel):
     thread_id: str                      # 会话 ID（由 /start 接口返回）
     action: str                         # 审批动作："continue" 或 "research"
-    keywords: list[str] = []            # 用户修改后的关键词（action="research" 时生效）
-    approved_paper_ids: list[str] = []  # 用户审批保留的论文 ID 列表
+    keywords: list[str] = Field(default_factory=list)            # 用户修改后的关键词（action="research" 时生效）
+    approved_paper_ids: list[str] = Field(default_factory=list)  # 用户审批保留的论文 ID 列表
 
 
 # ── 工具函数 ──────────────────────────────────────────────────────────────────
@@ -335,9 +339,17 @@ async def start_workflow(req: StartRequest):
     print(f"\n{'*' * 60}")
     print(f"[/api/workflow/start] 收到请求，thread_id={thread_id}")
     print(f"[/api/workflow/start] 摘要（前100字）：{req.abstract[:100]}...")
+    print(f"[/api/workflow/start] 目标期刊：{req.target_journals if req.target_journals else '（未指定）'}")
 
     # 启动图，graph.invoke 会在断点处自动暂停并返回
-    await graph.ainvoke({"abstract": req.abstract}, config=run_config)
+    await graph.ainvoke(
+        {
+            "abstract": req.abstract,
+            # 将目标期刊写入状态，供 search_node 透传到 OpenAlex 检索
+            "target_journals": [j.strip() for j in req.target_journals if j and j.strip()],
+        },
+        config=run_config,
+    )
 
     # 读取断点处的最新状态快照
     snapshot = graph.get_state(run_config)

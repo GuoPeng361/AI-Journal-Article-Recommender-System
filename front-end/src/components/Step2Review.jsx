@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import {
-  Card, Table, Tag, Input, Button, Progress, Space,
+  Card, Table, Tag, Input, Button, Progress, Space, Select,
   Typography, Divider, Tooltip, message, Row, Col
 } from 'antd'
 import {
@@ -43,6 +43,10 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
   const [researching, setResearching] = useState(false)
   const [continuing, setContinuing] = useState(false)
 
+  // ===== 本地筛选状态（仅影响页面展示，不触发后端请求） =====
+  const [selectedJournalFilters, setSelectedJournalFilters] = useState([])
+  const [selectedZoneFilters, setSelectedZoneFilters] = useState([])
+
   // 当 props 更新时，同步本地状态（重新检索后后台返回新数据）
   useEffect(() => {
     setLocalKeywords(keywords)
@@ -51,6 +55,9 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
   useEffect(() => {
     // 默认全选所有论文
     setSelectedRowKeys(papers.map((p) => p.id))
+    // 每次候选论文刷新时，重置本地筛选条件
+    setSelectedJournalFilters([])
+    setSelectedZoneFilters([])
   }, [papers])
 
   // 新增关键词输入框显示后自动聚焦
@@ -204,6 +211,47 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
     },
   ]
 
+  // 由当前候选论文动态生成“期刊名称”筛选选项
+  const journalFilterOptions = useMemo(() => {
+    const names = Array.from(
+      new Set(
+        (papers || [])
+          .map((p) => String(p['Journal Name'] || '').trim())
+          .filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+
+    return names.map((name) => ({ label: name, value: name }))
+  }, [papers])
+
+  // 由当前候选论文动态生成“中科院分区”筛选选项
+  const zoneFilterOptions = useMemo(() => {
+    const zones = Array.from(
+      new Set(
+        (papers || [])
+          .map((p) => String(p['中科院分区'] || '').trim())
+          .filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+
+    return zones.map((zone) => ({ label: zone, value: zone }))
+  }, [papers])
+
+  // 仅在前端本地过滤，不触发网络请求
+  const filteredPapers = useMemo(() => {
+    return (papers || []).filter((paper) => {
+      const journalName = String(paper['Journal Name'] || '').trim()
+      const zoneName = String(paper['中科院分区'] || '').trim()
+
+      const matchJournal =
+        selectedJournalFilters.length === 0 || selectedJournalFilters.includes(journalName)
+      const matchZone =
+        selectedZoneFilters.length === 0 || selectedZoneFilters.includes(zoneName)
+
+      return matchJournal && matchZone
+    })
+  }, [papers, selectedJournalFilters, selectedZoneFilters])
+
   // 行选择配置
   const rowSelection = {
     selectedRowKeys,
@@ -266,7 +314,7 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
           <Row justify="space-between" align="middle">
             <Col>
               <Title level={5} style={{ margin: 0 }}>
-                📄 候选论文列表（共 {papers.length} 篇）
+                📄 候选论文列表（展示 {filteredPapers.length} / 共 {papers.length} 篇）
               </Title>
             </Col>
             <Col>
@@ -279,10 +327,40 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
         bordered={false}
         className="shadow-sm"
       >
+        {/* 本地筛选工具栏：按期刊名称 + 中科院分区过滤当前页面展示 */}
+        <Row gutter={[12, 12]} className="mb-3">
+          <Col xs={24} md={12}>
+            <Text className="block mb-1" type="secondary">期刊名称筛选</Text>
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder="选择期刊名称（可多选）"
+              options={journalFilterOptions}
+              value={selectedJournalFilters}
+              onChange={setSelectedJournalFilters}
+              style={{ width: '100%' }}
+              maxTagCount="responsive"
+            />
+          </Col>
+          <Col xs={24} md={12}>
+            <Text className="block mb-1" type="secondary">中科院分区筛选</Text>
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder="选择中科院分区（可多选）"
+              options={zoneFilterOptions}
+              value={selectedZoneFilters}
+              onChange={setSelectedZoneFilters}
+              style={{ width: '100%' }}
+              maxTagCount="responsive"
+            />
+          </Col>
+        </Row>
+
         <Table
           rowKey="id"
           columns={columns}
-          dataSource={papers}
+          dataSource={filteredPapers}
           rowSelection={rowSelection}
           pagination={{ pageSize: 30, showSizeChanger: false }}
           scroll={{ x: 800 }}

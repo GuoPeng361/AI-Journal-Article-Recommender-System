@@ -29,11 +29,11 @@ export default function App() {
   const [loadingTip, setLoadingTip] = useState('') // 加载提示文案
 
   // ========== Step1 -> Step2：启动检索 ==========
-  const handleStart = async (inputAbstract) => {
+  const handleStart = async (inputAbstract, targetJournals = []) => {
     setLoading(true)
     setLoadingTip('正在检索相关文献，请稍候...')
     try {
-      const data = await startWorkflow(inputAbstract)
+      const data = await startWorkflow(inputAbstract, targetJournals)
       setAbstract(inputAbstract)
       setThreadId(data.thread_id)
       setKeywords(data.keywords || [])

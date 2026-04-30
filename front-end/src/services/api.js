@@ -26,10 +26,21 @@ apiClient.interceptors.response.use(
 /**
  * 启动检索工作流
  * @param {string} abstract - 用户输入的摘要文本
+ * @param {string[]} targetJournals - 用户限定的目标期刊（可选）
  * @returns {Promise<{ thread_id: string, keywords: string[], papers: object[] }>}
  */
-export const startWorkflow = (abstract) => {
-  return apiClient.post('/workflow/start', { abstract })
+export const startWorkflow = (abstract, targetJournals = []) => {
+  return apiClient.post(
+    '/workflow/start',
+    {
+      abstract,
+      target_journals: targetJournals,
+    },
+    {
+      // 启动检索可能耗时较长（OpenAlex 检索 + 向量计算），单独放宽超时
+      timeout: 180000,
+    }
+  )
 }
 
 /**

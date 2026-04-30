@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Card, Input, Button, Typography, message } from 'antd'
+import { Card, Input, Button, Typography, message, Select } from 'antd'
 import { SearchOutlined, FileTextOutlined } from '@ant-design/icons'
 
 const { TextArea } = Input
@@ -10,6 +10,7 @@ const MIN_CHARS = 50
 
 export default function Step1Input({ loading, onStart }) {
   const [abstract, setAbstract] = useState('')
+  const [targetJournals, setTargetJournals] = useState([])
   const [submitting, setSubmitting] = useState(false)
 
   // 字符数不足时禁用按钮
@@ -22,7 +23,15 @@ export default function Step1Input({ loading, onStart }) {
     }
     setSubmitting(true)
     try {
-      await onStart(abstract.trim())
+      // 规范化输入：去空白、去重，避免将空标签传给后端
+      const cleanedTargetJournals = Array.from(
+        new Set(
+          (targetJournals || [])
+            .map((name) => String(name || '').trim())
+            .filter(Boolean)
+        )
+      )
+      await onStart(abstract.trim(), cleanedTargetJournals)
     } catch (err) {
       message.error(`启动失败：${err.message}`)
     } finally {
@@ -60,6 +69,21 @@ export default function Step1Input({ loading, onStart }) {
           disabled={loading || submitting}
           style={{ fontSize: 14 }}
         />
+
+        {/* ===== 目标期刊输入（可选）===== */}
+        <div className="mt-4">
+          <Text className="block mb-2">限定目标期刊（可选）</Text>
+          <Select
+            mode="tags"
+            value={targetJournals}
+            onChange={setTargetJournals}
+            placeholder="例如：Nature, Science"
+            style={{ width: '100%' }}
+            disabled={loading || submitting}
+            tokenSeparators={[',']}
+            maxTagCount="responsive"
+          />
+        </div>
 
         {/* ===== 字符数提示 ===== */}
         <div className="mt-2 text-right">

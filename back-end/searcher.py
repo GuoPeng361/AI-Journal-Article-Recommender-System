@@ -207,32 +207,51 @@ async def _get_with_retries(session: aiohttp.ClientSession, url: str, retries: i
 
 # ── OpenAlex 检索 ─────────────────────────────────────────────────────────────
 
-async def _fetch_range_results(
+async def _fetch_range_results_async(
     session: aiohttp.ClientSession,
     query_encoded: str,
     min_cite: int,
     max_cite: int,
     per_range_count: int,
+    target_journals: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """抓取单个被引区间的论文列表。"""
     cite_filter = f"{min_cite}-{max_cite}" if max_cite else f">{min_cite - 1}"
+    filters = [
+        f"abstract.search:{query_encoded}",
+        f"cited_by_count:{cite_filter}",
+    ]
+
+    # 若用户指定了目标期刊，则拼接 OpenAlex 期刊名称过滤条件（OR 使用 |）
+    cleaned_journals = [j.strip() for j in (target_journals or []) if j and j.strip()]
+    if cleaned_journals:
+        journal_expr = "|".join(cleaned_journals)
+        journal_expr_encoded = quote(journal_expr, safe="|")
+        filters.append(f"primary_location.source.display_name.search:{journal_expr_encoded}")
+
+    filter_param = ",".join(filters)
     url = (
         f"https://api.openalex.org/works"
-        f"?filter=abstract.search:{query_encoded},"
-        f"cited_by_count:{cite_filter}"
+        f"?filter={filter_param}"
         f"&per-page={per_range_count}"
     )
     data = await _get_with_retries(session, url)
     return data.get("results", []) if data else []
 
 
-async def search_openalex_async(query_expression: str, per_range_count: int = PER_RANGE_COUNT) -> list[dict[str, Any]]:
+async def search_openalex_async(
+    query_expression: str,
+    per_range_count: int = PER_RANGE_COUNT,
+    target_journals: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """异步并发抓取各被引区间论文，并对相同检索式做 TTL 缓存。"""
     query = query_expression.strip()
     if not query:
         return []
 
-    cache_key = f"{query}|{per_range_count}"
+    cleaned_journals = [j.strip() for j in (target_journals or []) if j and j.strip()]
+    journal_key = "|".join(sorted(set(cleaned_journals), key=str.lower))
+    cache_key = f"{query}|{per_range_count}|{journal_key}"
     if cache_key in OPENALEX_CACHE:
         # 返回副本，避免调用方误改缓存内容
         return [dict(p) for p in OPENALEX_CACHE[cache_key]]
@@ -243,7 +262,7 @@ async def search_openalex_async(query_expression: str, per_range_count: int = PE
 
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         tasks = [
-            _fetch_range_results(session, query_encoded, mn, mx, per_range_count)
+            _fetch_range_results_async(session, query_encoded, mn, mx, per_range_count, cleaned_journals)
             for mn, mx in CITATION_RANGES
         ]
         responses = await asyncio.gather(*tasks, return_exceptions=True)
