@@ -274,8 +274,22 @@ async def search_openalex_async(
             continue
         all_results.extend(item)
 
-    OPENALEX_CACHE[cache_key] = list(all_results)
-    return all_results
+    # 不同被引区间可能返回重复论文（同一 OpenAlex id），此处按 id 去重
+    deduped_results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for paper in all_results:
+        paper_id = str(paper.get("id") or "").strip()
+        if paper_id:
+            if paper_id in seen_ids:
+                continue
+            seen_ids.add(paper_id)
+            deduped_results.append(paper)
+        else:
+            # 极少数无 id 数据保留，避免误删有效记录
+            deduped_results.append(paper)
+
+    OPENALEX_CACHE[cache_key] = list(deduped_results)
+    return deduped_results
 
 
 # ── 单篇论文处理 ──────────────────────────────────────────────────────────────

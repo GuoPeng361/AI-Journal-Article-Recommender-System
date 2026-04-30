@@ -47,6 +47,27 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
   const [selectedJournalFilters, setSelectedJournalFilters] = useState([])
   const [selectedZoneFilters, setSelectedZoneFilters] = useState([])
 
+  // 兜底去重：避免后端偶发重复数据导致 Table rowKey 冲突
+  const dedupedPapers = useMemo(() => {
+    const result = []
+    const seenIds = new Set()
+
+    for (const paper of papers || []) {
+      const id = String(paper?.id || '').trim()
+      if (!id) {
+        result.push(paper)
+        continue
+      }
+      if (seenIds.has(id)) {
+        continue
+      }
+      seenIds.add(id)
+      result.push(paper)
+    }
+
+    return result
+  }, [papers])
+
   // 当 props 更新时，同步本地状态（重新检索后后台返回新数据）
   useEffect(() => {
     setLocalKeywords(keywords)
@@ -54,11 +75,11 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
 
   useEffect(() => {
     // 默认全选所有论文
-    setSelectedRowKeys(papers.map((p) => p.id))
+    setSelectedRowKeys(dedupedPapers.map((p) => p.id).filter(Boolean))
     // 每次候选论文刷新时，重置本地筛选条件
     setSelectedJournalFilters([])
     setSelectedZoneFilters([])
-  }, [papers])
+  }, [dedupedPapers])
 
   // 新增关键词输入框显示后自动聚焦
   useEffect(() => {
@@ -215,31 +236,31 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
   const journalFilterOptions = useMemo(() => {
     const names = Array.from(
       new Set(
-        (papers || [])
+        (dedupedPapers || [])
           .map((p) => String(p['Journal Name'] || '').trim())
           .filter(Boolean)
       )
     ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
 
     return names.map((name) => ({ label: name, value: name }))
-  }, [papers])
+  }, [dedupedPapers])
 
   // 由当前候选论文动态生成“中科院分区”筛选选项
   const zoneFilterOptions = useMemo(() => {
     const zones = Array.from(
       new Set(
-        (papers || [])
+        (dedupedPapers || [])
           .map((p) => String(p['中科院分区'] || '').trim())
           .filter(Boolean)
       )
     ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
 
     return zones.map((zone) => ({ label: zone, value: zone }))
-  }, [papers])
+  }, [dedupedPapers])
 
   // 仅在前端本地过滤，不触发网络请求
   const filteredPapers = useMemo(() => {
-    return (papers || []).filter((paper) => {
+    return (dedupedPapers || []).filter((paper) => {
       const journalName = String(paper['Journal Name'] || '').trim()
       const zoneName = String(paper['中科院分区'] || '').trim()
 
@@ -250,7 +271,7 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
 
       return matchJournal && matchZone
     })
-  }, [papers, selectedJournalFilters, selectedZoneFilters])
+  }, [dedupedPapers, selectedJournalFilters, selectedZoneFilters])
 
   // 行选择配置
   const rowSelection = {
@@ -314,7 +335,7 @@ export default function Step2Review({ loading, keywords, papers, onResearch, onC
           <Row justify="space-between" align="middle">
             <Col>
               <Title level={5} style={{ margin: 0 }}>
-                📄 候选论文列表（展示 {filteredPapers.length} / 共 {papers.length} 篇）
+                📄 候选论文列表（展示 {filteredPapers.length} / 共 {dedupedPapers.length} 篇）
               </Title>
             </Col>
             <Col>

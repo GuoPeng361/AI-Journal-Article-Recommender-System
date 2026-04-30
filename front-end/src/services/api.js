@@ -53,5 +53,9 @@ export const startWorkflow = (abstract, targetJournals = []) => {
  * @returns {Promise<object>} - 根据 action 不同返回不同结构
  */
 export const submitFeedback = (payload) => {
-  return apiClient.post('/workflow/feedback', payload)
+  const action = payload?.action
+  // continue 阶段会触发大模型批量评估，耗时通常显著高于 research
+  const timeout = action === 'continue' ? 300000 : 180000
+
+  return apiClient.post('/workflow/feedback', payload, { timeout })
 }
